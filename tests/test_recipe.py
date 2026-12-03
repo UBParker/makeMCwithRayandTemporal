@@ -1,0 +1,46 @@
+from dataclasses import replace
+
+import pytest
+
+from mccampaign.recipe import load_recipe, recipe_hash, render_command
+
+
+def test_load_fake_recipe():
+    r = load_recipe("recipes/fake.yaml")
+    assert [s.name for s in r.steps] == ["generate", "reconstruct", "convert"]
+    assert r.final_output == "nano.npz"
+
+
+def test_recipe_hash_changes_with_command():
+    r = load_recipe("recipes/fake.yaml")
+    r2 = replace(r, steps=(replace(r.steps[0], command="x"),) + r.steps[1:])
+    assert recipe_hash(r) != recipe_hash(r2) and len(recipe_hash(r)) == 64
+
+
+def test_recipe_rejects_step_input_no_earlier_step_produces(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        """
+name: bad
+image: none
+final_output: out.npz
+stat_fields: [pt]
+steps:
+  - name: first
+    command: "make out.npz from missing.root"
+    inputs: [missing.root]
+    outputs: [out.npz]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+"""
+    )
+    with pytest.raises(ValueError, match="missing.root"):
+        load_recipe(str(path))
+
+
+def test_render_command_fills_placeholders():
+    step = load_recipe("recipes/fake.yaml").steps[0]
+    out = render_command(step, job=3, events=5, seed=42, first_event=3_000_001)
+    assert "{" not in out
+    assert "3" in out and "5" in out and "42" in out and "3000001" in out

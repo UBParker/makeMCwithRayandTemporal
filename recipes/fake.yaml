@@ -1,0 +1,28 @@
+# Stand-in recipe for tests and demos. The fake runner ignores the commands and
+# writes each output file itself; no container is started.
+name: fake
+image: none
+final_output: nano.npz
+stat_fields: [pt, eta]
+steps:
+  - name: generate
+    command: "fake-generate --job {job} --events {events} --seed {seed} --first-event {first_event}"
+    inputs: []
+    outputs: [gen.root]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+  - name: reconstruct
+    command: "fake-reconstruct --job {job} --events {events} --seed {seed} --first-event {first_event}"
+    inputs: [gen.root]
+    outputs: [reco.root]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+  - name: convert
+    command: "fake-convert --job {job} --events {events} --seed {seed} --first-event {first_event}"
+    inputs: [reco.root]
+    outputs: [nano.npz]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30

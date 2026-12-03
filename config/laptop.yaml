@@ -1,0 +1,9 @@
+storage_root: data/campaigns
+catalog_url: sqlite:///data/catalog.db
+ray_address: null
+temporal_address: localhost:7233
+task_queue: mc-campaign
+runner: fake
+max_attempts: 3
+heartbeat_timeout_s: 60
+docker_memory_mb: 7000
