@@ -7,14 +7,8 @@ from mccampaign.execution import init_ray, submit_step
 from mccampaign.recipe import Step
 from mccampaign.runner import StepFailed, StepRequest
 
-DOCKER_MB = 200
-
-
-@pytest.fixture(scope="session", autouse=True)
-def ray_cluster():
-    init_ray(None, DOCKER_MB, num_cpus=2)
-    yield
-    ray.shutdown()
+# The session's Ray has 200 MB of "docker_mb" (see conftest.py).
+pytestmark = pytest.mark.usefixtures("ray_cluster")
 
 
 def make_req(workdir, *, step_name="generate", memory_mb=100, job=1, attempt=1):

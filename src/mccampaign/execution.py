@@ -1,5 +1,7 @@
 """Run steps as Ray tasks, sized by CPU and by a custom "docker_mb" memory resource."""
 
+import os
+
 import ray
 
 from mccampaign.runner import StepRequest, StepResult, get_runner
@@ -19,6 +21,11 @@ def init_ray(address: str | None, docker_memory_mb: int, num_cpus: int | None = 
         ray.init(num_cpus=num_cpus, resources={"docker_mb": docker_memory_mb})
 
 
+# Runner settings read from the environment. Ray's worker processes keep the environment
+# Ray started with, so the submitting process's current values are passed with each task.
+_FORWARDED_ENV = ("MCC_FAKE_SLEEP",)
+
+
 @ray.remote
 def _run_step(req: StepRequest, runner_name: str) -> StepResult:
     return get_runner(runner_name).run(req)
@@ -26,11 +33,13 @@ def _run_step(req: StepRequest, runner_name: str) -> StepResult:
 
 def submit_step(req: StepRequest, runner_name: str) -> "ray.ObjectRef":
     """Start the step as a Ray task; the returned ref resolves to a StepResult."""
+    env_vars = {k: os.environ[k] for k in _FORWARDED_ENV if k in os.environ}
     # Temporal is the only layer that retries, so Ray retries are off.
     return _run_step.options(
         num_cpus=req.step.cpus,
         resources={"docker_mb": req.step.memory_mb},
         max_retries=0,
+        runtime_env={"env_vars": env_vars} if env_vars else None,
     ).remote(req, runner_name)
 
 
