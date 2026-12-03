@@ -10,11 +10,18 @@ _CHUNK = 1 << 20
 class Storage:
     def __init__(self, root: str):
         # url_to_fs picks the filesystem from the scheme; gs:// needs the optional gcsfs.
+        # For gs:// roots the returned paths lose the scheme; this version uses local folders only.
         self.fs, self.root = url_to_fs(root)
         self.root = self.root.rstrip("/")
 
     def job_dir(self, campaign: str, job: int) -> str:
         return f"{self.root}/{campaign}/job-{job}"
+
+    def ensure_job_dir(self, campaign: str, job: int) -> str:
+        """Create the job folder if needed and return its path."""
+        d = self.job_dir(campaign, job)
+        self.fs.makedirs(d, exist_ok=True)
+        return d
 
     def path(self, campaign: str, job: int, name: str) -> str:
         return f"{self.job_dir(campaign, job)}/{name}"

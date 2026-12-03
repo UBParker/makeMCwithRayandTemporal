@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
     create_engine,
     delete,
@@ -29,6 +30,21 @@ SQLITE_BUSY_TIMEOUT_MS = 30_000
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+class _UTCDateTime(TypeDecorator):
+    """Timezone-aware UTC datetimes on every backend (SQLite drops the timezone)."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return value.astimezone(UTC) if value is not None else None
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 # Row types handed to callers.
@@ -102,7 +118,7 @@ class _Campaign(_Base):
     jobs: Mapped[int] = mapped_column(Integer)
     events_per_job: Mapped[int] = mapped_column(Integer)
     seed: Mapped[int] = mapped_column(Integer)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(_UTCDateTime())
 
 
 class _Attempt(_Base):
@@ -120,8 +136,8 @@ class _Attempt(_Base):
     cpu_s: Mapped[float | None] = mapped_column(Float, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     log_tail: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(_UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(_UTCDateTime(), nullable=True)
 
 
 class _Artifact(_Base):
@@ -225,6 +241,7 @@ def _make_engine(url: str):
         if not in_memory:
             cur.execute("PRAGMA journal_mode=WAL")
         cur.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        cur.execute("PRAGMA foreign_keys=ON")
         cur.close()
 
     return engine

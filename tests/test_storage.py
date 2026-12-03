@@ -38,3 +38,11 @@ def test_commit_without_tmp_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         s.commit(s.tmp_path(final, 1), final)
     assert not s.exists(final)
+
+
+def test_ensure_job_dir_creates_folder(tmp_path):
+    s = Storage(str(tmp_path))
+    d = s.ensure_job_dir("a", 2)
+    assert d == s.job_dir("a", 2)
+    assert os.path.isdir(d)
+    assert s.ensure_job_dir("a", 2) == d  # idempotent

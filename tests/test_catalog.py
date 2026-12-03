@@ -1,6 +1,9 @@
 import sqlite3
+from contextlib import closing
+from datetime import timedelta
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from mccampaign.catalog import Catalog
 
@@ -133,7 +136,26 @@ def test_record_checks(tmp_path):
 def test_sqlite_file_uses_wal_and_busy_timeout(tmp_path):
     c = cat(tmp_path)
     c.create_campaign("a", "fake", "h", "none", 2, 5, 7)
-    with sqlite3.connect(f"{tmp_path}/c.db") as conn:
+    with closing(sqlite3.connect(f"{tmp_path}/c.db")) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     with c.engine.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() > 0
+
+
+def test_times_come_back_with_timezone(tmp_path):
+    c = cat(tmp_path)
+    c.create_campaign("a", "fake", "h", "none", 2, 5, 7)
+    i = c.start_attempt("a", 1, "generate", 1, 123)
+    c.finish_attempt(i, ok=True, wall_s=1.0, cpu_s=1.0, error=None, log_tail="")
+    (row,) = c.attempts("a")
+    assert c.get_campaign("a").created_at.tzinfo is not None
+    assert c.list_campaigns()[0].created_at.tzinfo is not None
+    assert row.started_at.tzinfo is not None
+    assert row.finished_at.tzinfo is not None
+    assert row.finished_at - row.started_at >= timedelta(0)
+
+
+def test_start_attempt_for_unknown_campaign_raises(tmp_path):
+    c = cat(tmp_path)
+    with pytest.raises(IntegrityError):
+        c.start_attempt("missing", 1, "generate", 1, 123)
