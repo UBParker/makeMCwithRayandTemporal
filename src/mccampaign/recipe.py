@@ -55,11 +55,14 @@ def load_recipe(path: str) -> Recipe:
         data = yaml.safe_load(f)
     steps = tuple(_step_from_dict(s) for s in data["steps"])
     _check_inputs_produced(steps)
+    final_output = data["final_output"]
+    if not any(final_output in step.outputs for step in steps):
+        raise ValueError(f"final_output {final_output!r} is not produced by any step")
     return Recipe(
         name=data["name"],
         image=data["image"],
         steps=steps,
-        final_output=data["final_output"],
+        final_output=final_output,
         stat_fields=tuple(data.get("stat_fields", ())),
     )
 

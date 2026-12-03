@@ -39,6 +39,28 @@ steps:
         load_recipe(str(path))
 
 
+def test_recipe_rejects_final_output_no_step_produces(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        """
+name: bad
+image: none
+final_output: nano.npz
+stat_fields: [pt]
+steps:
+  - name: first
+    command: "make out.npz"
+    inputs: []
+    outputs: [out.npz]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+"""
+    )
+    with pytest.raises(ValueError, match="nano.npz"):
+        load_recipe(str(path))
+
+
 def test_render_command_fills_placeholders():
     step = load_recipe("recipes/fake.yaml").steps[0]
     out = render_command(step, job=3, events=5, seed=42, first_event=3_000_001)

@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cloud = ["gcsfs>=2024.6"]
+cloud = ["gcsfs>=2024.6", "psycopg[binary]>=3.1"]
 
 [project.scripts]
 mcc = "mccampaign.cli:main"
