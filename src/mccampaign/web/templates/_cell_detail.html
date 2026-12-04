@@ -1,0 +1,75 @@
+{#- An htmx request gets this fragment alone; a plain link gets it inside the page layout. -#}
+{% extends "_content_only.html" if partial else "base.html" %}
+{% block title %}{{ name }} job {{ d.job }} {{ d.step }}{% endblock %}
+{% block heading %}Campaign: {{ name }}{% endblock %}
+{% block actions %}<a class="btn" href="/campaigns/{{ name }}">Back to grid</a>{% endblock %}
+{% block content %}
+<section class="panel detail">
+  <h2>job {{ d.job }} · {{ d.step }} <span class="c cell-{{ d.cell.status }}">{{ d.cell.text }}</span></h2>
+
+  <div class="detail-actions">
+    {% if d.can_retry %}
+    <form method="post" action="/campaigns/{{ name }}/jobs/{{ d.job }}/steps/{{ d.step }}/retry">
+      <button type="submit" class="btn">Retry {{ d.step }}</button>
+    </form>
+    {% endif %}
+    {% if d.can_cancel %}
+    <form method="post" action="/campaigns/{{ name }}/jobs/{{ d.job }}/cancel">
+      <button type="submit" class="btn danger">Cancel job {{ d.job }}</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <dl>
+    <dt>Seed</dt><dd>{{ d.seed if d.seed is not none else "not run yet" }}</dd>
+    {% if d.error %}<dt>Last error</dt><dd class="error-text">{{ d.error }}</dd>{% endif %}
+  </dl>
+
+  <h3>Attempts</h3>
+  {% if d.attempts %}
+  <table class="list">
+    <thead><tr><th>Attempt</th><th>Started (UTC)</th><th>Result</th><th>Wall</th><th>CPU</th><th>Error</th></tr></thead>
+    <tbody>
+    {% for a in d.attempts %}
+      <tr>
+        <td>{{ a.attempt }}</td>
+        <td>{{ a.started_at.strftime("%Y-%m-%d %H:%M:%S") }}</td>
+        <td>{% if a.ok is none %}▶ running{% elif a.ok %}✓ ok{% else %}✕ failed{% endif %}</td>
+        <td>{{ "%.1f s"|format(a.wall_s) if a.wall_s is not none else "" }}</td>
+        <td>{{ "%.1f s"|format(a.cpu_s) if a.cpu_s is not none else "" }}</td>
+        <td>{{ a.error or "" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No attempts yet.</p>
+  {% endif %}
+
+  <h3>Outputs</h3>
+  {% if d.outputs %}
+  <table class="list">
+    <thead><tr><th>File</th><th>Events</th><th>sha256</th><th>Inputs</th></tr></thead>
+    <tbody>
+    {% for o in d.outputs %}
+      <tr>
+        <td title="{{ o.path }}">{{ o.name }}</td>
+        <td>{{ o.events if o.events is not none else "" }}</td>
+        <td class="mono">{{ o.checksum }}</td>
+        <td>
+          {% for i in o.lineage.get("inputs", []) %}
+          <div>{{ i.name }} <span class="mono">{{ i.checksum or "unknown" }}</span></div>
+          {% else %}none{% endfor %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No outputs recorded.</p>
+  {% endif %}
+
+  <h3>Log tail</h3>
+  {% if d.log_tail %}<pre class="log">{{ d.log_tail }}</pre>{% else %}<p class="muted">No log.</p>{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block content %}
+{% if error %}<p class="message error" role="alert">{{ error }}</p>{% endif %}
+
+<section class="panel">
+  <h2>Campaigns</h2>
+  {% if campaigns %}
+  <table class="list">
+    <thead><tr><th>Name</th><th>Recipe</th><th>Jobs</th><th>Events per job</th><th>Started (UTC)</th></tr></thead>
+    <tbody>
+    {% for c in campaigns %}
+      <tr>
+        <td><a href="/campaigns/{{ c.name }}">{{ c.name }}</a></td>
+        <td>{{ c.recipe_name }}</td>
+        <td>{{ c.jobs }}</td>
+        <td>{{ c.events_per_job }}</td>
+        <td>{{ c.created_at.strftime("%Y-%m-%d %H:%M") }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No campaigns yet.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <h2>New campaign</h2>
+  <form method="post" action="/campaigns" class="new">
+    <label>Name
+      <input name="name" value="{{ form.name }}" required pattern="[a-z0-9-]{1,40}" maxlength="40"
+             placeholder="qcd-test-01">
+    </label>
+    <label>Recipe
+      <select name="recipe">
+        {% for r in recipes %}
+        <option value="{{ r }}"{% if r == form.recipe %} selected{% endif %}>{{ r }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Jobs
+      <input name="jobs" type="number" min="1" max="500" value="{{ form.jobs }}" required>
+    </label>
+    <label>Events per job
+      <input name="events_per_job" type="number" min="1" max="100000" value="{{ form.events_per_job }}" required>
+    </label>
+    <button type="submit" class="btn">Start campaign</button>
+  </form>
+</section>
+{% endblock %}

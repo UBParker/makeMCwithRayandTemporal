@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Campaigns{% endblock %} · mccampaign</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx-2.0.11.min.js"></script>
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <div class="mk">
+    <header class="bar">
+      <b>{% block heading %}Campaigns{% endblock %}</b>
+      <div class="actions">{% block actions %}{% endblock %}</div>
+    </header>
+    <main class="body">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</body>
+</html>
