@@ -485,6 +485,7 @@ def test_running_campaign_shows_pause_only(client, seeded):
     html = client.get("/campaigns/demo").text
     assert _buttons(html) == {"pause"}
     assert STOPPED not in _text(html) and "Paused" not in html
+    assert "Pause state unknown" not in html
 
 
 def test_finished_job_has_no_cancel(client, seeded):
@@ -529,6 +530,9 @@ def test_paused_badge_and_matching_button(client, seeded):
     assert "Paused" not in html and _buttons(html) == {"pause"}
 
 
+UNKNOWN = "Pause state unknown: the worker is not answering."
+
+
 def _has_badge(html):
     return bool(re.search(r'class="badge paused"', html))
 
@@ -565,15 +569,18 @@ def test_paused_badge_survives_a_web_restart(settings, temporal, seeded):
     TimeoutError(),
     RuntimeError("anything else"),
 ])
-def test_page_renders_without_badge_when_the_query_fails(client, temporal, seeded, error):
-    temporal.paused[campaign_workflow_id("demo")] = True
+@pytest.mark.parametrize("paused", [True, False])
+def test_unanswered_query_shows_unknown_and_both_buttons(client, temporal, seeded, error, paused):
+    temporal.paused[campaign_workflow_id("demo")] = paused
     temporal.query_error = error
     r = client.get("/campaigns/demo")
     assert r.status_code == 200
-    assert not _has_badge(r.text) and _buttons(r.text) == {"pause"}
+    assert not _has_badge(r.text) and _buttons(r.text) == {"pause", "resume"}
+    assert UNKNOWN in _text(r.text)
     assert 'class="message' not in r.text
     r = client.get("/campaigns/demo/grid")
     assert r.status_code == 200 and not _has_badge(r.text)
+    assert _buttons(r.text) == {"pause", "resume"} and UNKNOWN in _text(r.text)
 
 
 class SlowQueryHandle(StubHandle):
@@ -593,6 +600,7 @@ def test_slow_query_does_not_hold_the_page(settings, seeded, monkeypatch):
     r = client.get("/campaigns/demo")
     assert time.monotonic() - start < 5
     assert r.status_code == 200 and not _has_badge(r.text)
+    assert UNKNOWN in _text(r.text) and _buttons(r.text) == {"pause", "resume"}
 
 
 @pytest.mark.parametrize("status", [S.COMPLETED, S.CANCELED, S.FAILED, "missing"])
@@ -602,7 +610,7 @@ def test_closed_workflow_is_not_queried(settings, seeded, status):
     html = client.get("/campaigns/demo").text
     client.get("/campaigns/demo/grid")
     assert temporal.queries == []
-    assert not _has_badge(html)
+    assert not _has_badge(html) and "Pause state unknown" not in html
 
 
 def test_actions_are_refreshed_while_polling(client, seeded):

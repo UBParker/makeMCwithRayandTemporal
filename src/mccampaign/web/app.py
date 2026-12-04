@@ -367,8 +367,9 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
     starting: dict[str, float] = {}
     # Campaign workflow status from Temporal, with the clock time it was asked.
     states: dict[str, tuple[float, str | None]] = {}
-    # Answers of the campaign workflow's is_paused query, with the clock time it was asked.
-    paused: dict[str, tuple[float, bool]] = {}
+    # Answers of the campaign workflow's is_paused query, with the clock time it was asked;
+    # None when it was not answered.
+    paused: dict[str, tuple[float, bool | None]] = {}
     unreachable = f"Cannot reach Temporal at {settings.temporal_address}"
 
     def render(request, template, context, status_code=200):
@@ -393,8 +394,8 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         states[name] = (_clock(), state)
         return state
 
-    async def is_paused(name: str) -> bool:
-        """The campaign workflow's is_paused query; False if it cannot be answered in time."""
+    async def is_paused(name: str) -> bool | None:
+        """The campaign workflow's is_paused query; None if it is not answered in time."""
         cached = paused.get(name)
         if cached is not None and _clock() - cached[0] < STATUS_TTL_S:
             return cached[1]
@@ -405,9 +406,9 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
 
         try:
             answer = await temporal.call(query, QUERY_TIMEOUT_S) is True
-        except Exception as e:  # finished, not found, unreachable or slow: no badge
+        except Exception as e:  # no worker, unreachable, slow or just finished: unknown
             log.debug("no paused state for campaign %s: %r", name, e)
-            answer = False
+            answer = None
         paused[name] = (_clock(), answer)
         return answer
 
@@ -420,7 +421,8 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
             "finished": finished,
             # Asked only of a running workflow: a closed one cannot be paused, and when the
             # status is unknown, Temporal would not answer the query in time either.
-            "paused": state == "running" and await is_paused(name),
+            # True, False, or None when a running workflow does not answer.
+            "paused": await is_paused(name) if state == "running" else False,
         }
 
     def home(request, *, form=None, error=None, status_code=200):

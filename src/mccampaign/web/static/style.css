@@ -24,6 +24,8 @@ a { color: inherit; }
 .bar .actions, .campaign-actions { display: flex; align-items: center; }
 .badge { display: inline-block; border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 600; margin-left: 6px; }
 .badge.paused { background: #f4c542; color: var(--ink); }
+/* Muted for the dark header bar, where --muted would be unreadable. */
+.pause-unknown { font-size: 12px; color: #cfc6ea; margin-left: 6px; }
 .bar form { margin: 0; }
 .btn { display: inline-block; background: var(--running); color: #fff; border: 0; border-radius: 5px; padding: 5px 12px; font: inherit; font-size: 12px; margin-left: 6px; cursor: pointer; text-decoration: none; }
 .btn.ghost { background: transparent; border: 1px solid #8f7fc0; }
