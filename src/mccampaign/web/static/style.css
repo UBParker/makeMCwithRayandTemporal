@@ -1,4 +1,4 @@
-/* Palette and layout from docs/mockup-job-grid.html. Status colors are fixed by the
+/* Palette and layout for the job grid. Status colors are fixed by the
    project constraints; every status also carries a symbol and words in the page. */
 :root {
   --good: #1f9d55;
