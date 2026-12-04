@@ -53,10 +53,16 @@ print(f"{value:08x}")
 ' "$1"
 }
 
-# True if file has the expected size and adler32 checksum.
-verified() {
-  local file=$1 bytes=$2 adler=$3
-  [ "$(file_size "$file")" = "$bytes" ] && [ "$(adler32_of "$file")" = "$adler" ]
+# Print the file's adler32, or fail with a message (and delete nothing) if it cannot be
+# computed, so a tool problem is never mistaken for a corrupt download.
+checksum_of() {
+  local value
+  value=$(adler32_of "$1") || value=""
+  if [ -z "$value" ]; then
+    echo "could not compute the adler32 checksum of $1 (is python3 working?); nothing deleted" >&2
+    return 3
+  fi
+  echo "$value"
 }
 
 # Fetch url into target in `pieces` byte ranges at once, then check size and adler32.
@@ -67,12 +73,17 @@ verified() {
 download_pileup() {
   local target=$1 url=$2 bytes=$3 adler=$4 pieces=$5
   case "$pieces" in
-    '' | *[!0-9]* | 0) echo "PILEUP_PIECES must be a positive integer, got '$pieces'" >&2; return 2 ;;
+    # Leading zeros are refused too: shell arithmetic would read 010 as octal.
+    '' | *[!0-9]* | 0*) echo "PILEUP_PIECES must be a positive integer, got '$pieces'" >&2; return 2 ;;
   esac
+  local sum
   if [ -f "$target" ]; then
-    if verified "$target" "$bytes" "$adler"; then
-      echo "already downloaded; size and adler32 $adler match"
-      return 0
+    if [ "$(file_size "$target")" = "$bytes" ]; then
+      sum=$(checksum_of "$target") || return 3
+      if [ "$sum" = "$adler" ]; then
+        echo "already downloaded; size and adler32 $adler match"
+        return 0
+      fi
     fi
     echo "$target does not match the published size and checksum; fetching it again"
     rm -f "$target"
@@ -115,7 +126,8 @@ download_pileup() {
     rm -f "$target.joining"
     return 1
   fi
-  if [ "$(adler32_of "$target.joining")" != "$adler" ]; then
+  sum=$(checksum_of "$target.joining") || { rm -f "$target.joining"; return 3; }
+  if [ "$sum" != "$adler" ]; then
     echo "pileup checksum does not match adler32 $adler; deleted the pieces, run again" >&2
     rm -f "$target.joining" "$target".part*
     return 1

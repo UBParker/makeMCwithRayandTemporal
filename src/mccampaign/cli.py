@@ -113,7 +113,10 @@ def check_ports_free(ports: list[tuple[int, str | None]]) -> None:
             continue
         if what is None:
             sys.exit(f"port {port} is already in use; pass --port or stop the process using it")
-        sys.exit(f"port {port} ({what}) is already in use; stop the process using it")
+        sys.exit(
+            f"port {port} ({what}) is already in use (a previous mcc up may still be running); "
+            "stop the process using it"
+        )
 
 
 def _wait_for_port(port: int, proc: subprocess.Popen, what: str) -> None:
@@ -175,6 +178,12 @@ def up(config: str | None, web_port: int) -> None:
         procs.append((name, proc))
         return proc
 
+    # The children have sessions of their own, so a closed terminal (SIGHUP) or a plain
+    # `kill` (SIGTERM) reaches only mcc; both stop everything, as Ctrl-C does.
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
         temporal_proc = start("temporal", [
             temporal, "server", "start-dev", "--port", str(port),
@@ -205,7 +214,13 @@ def up(config: str | None, web_port: int) -> None:
     except KeyboardInterrupt:
         print("\nStopping...", flush=True)
     finally:
+        # Ignore further signals while stopping, so a second one cannot cut the cleanup short.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
         _stop(procs)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 # mcc demo-kill.

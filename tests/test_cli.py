@@ -2,8 +2,10 @@
 
 import asyncio
 import os
+import signal
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -150,7 +152,8 @@ def test_taken_temporal_port_names_it():
         with pytest.raises(SystemExit) as done:
             cli.check_ports_free([(port, "the Temporal server")])
     assert done.value.code == (
-        f"port {port} (the Temporal server) is already in use; stop the process using it"
+        f"port {port} (the Temporal server) is already in use "
+        "(a previous mcc up may still be running); stop the process using it"
     )
 
 
@@ -210,3 +213,77 @@ def test_demo_kill_docker_failure_exits_nonzero(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_docker", lambda *args: None)
     with pytest.raises(SystemExit, match="docker kill mcc-real-j1-generate-a1 failed"):
         cli.main(["demo-kill", "--campaign", "real", "--config", write_config(tmp_path, settings)])
+
+
+# Runs `mcc up` with stand-in children: each listens on the ports its real counterpart
+# would open, writes its pid into a folder, and then waits.
+STAND_IN = """
+import os, socket, sys, time
+for port in sys.argv[2:]:
+    s = socket.socket(); s.bind(("127.0.0.1", int(port))); s.listen(); globals()[port] = s
+open(os.path.join(sys.argv[1], str(os.getpid())), "w").close()
+time.sleep(600)
+"""
+
+DRIVER = """
+import subprocess, sys
+from mccampaign import cli
+pids, stand_in, ui_port, config, web_port = sys.argv[1:6]
+cli.TEMPORAL_UI_PORT = int(ui_port)
+cli.STOP_TIMEOUT_S = 3
+cli.shutil.which = lambda name: "temporal"
+real_popen = subprocess.Popen
+
+def popen(args, **kwargs):
+    ports = [args[i + 1] for i, a in enumerate(args) if a in ("--port", "--ui-port")]
+    return real_popen([sys.executable, stand_in, pids, *ports], **kwargs)
+
+cli.subprocess.Popen = popen
+cli.up(config, int(web_port))
+"""
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_up_stops_its_children_on_sigterm_and_sighup(tmp_path, sig):
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    (tmp_path / "stand_in.py").write_text(STAND_IN)
+    (tmp_path / "driver.py").write_text(DRIVER)
+    settings = Settings(
+        storage_root=str(tmp_path / "campaigns"),
+        catalog_url=f"sqlite:///{tmp_path}/c.db",
+        temporal_address=f"localhost:{free_port()}",
+    )
+    up = subprocess.Popen(
+        [sys.executable, str(tmp_path / "driver.py"), str(pids), str(tmp_path / "stand_in.py"),
+         str(free_port()), write_config(tmp_path, settings), str(free_port())],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    lines = []
+    for line in up.stdout:
+        lines.append(line)
+        if "mcc is up" in line:
+            break
+    else:
+        pytest.fail("mcc up did not start:\n" + "".join(lines))
+    children = [int(p.name) for p in pids.iterdir()]
+    assert len(children) == 3  # temporal, worker, web
+    up.send_signal(sig)
+    assert up.wait(timeout=15) == 0
+    up.stdout.close()
+    deadline = time.monotonic() + 5
+    alive = children
+    while alive and time.monotonic() < deadline:
+        alive = [pid for pid in children if _alive(pid)]
+        time.sleep(0.05)
+    assert alive == []
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True

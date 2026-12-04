@@ -28,8 +28,8 @@ def source(tmp_path):
     return path, data, f"{zlib.adler32(data):08x}"
 
 
-def download(target, url, size, adler, pieces):
-    command = f'source "{SCRIPT}"; download_pileup "$@"'
+def download(target, url, size, adler, pieces, prelude=""):
+    command = f'source "{SCRIPT}"; {prelude} download_pileup "$@"'
     args = [str(target), url, str(size), adler, str(pieces)]
     return subprocess.run(
         [BASH, "-c", command, "test", *args], capture_output=True, text=True, check=False
@@ -95,9 +95,32 @@ def test_existing_file_is_verified_not_refetched(source, tmp_path):
     assert "already downloaded" in done.stdout
 
 
-@pytest.mark.parametrize("pieces", ["0", "-2", "abc", "4x"])
+@pytest.mark.parametrize("pieces", ["0", "-2", "abc", "4x", "00", "08", "010"])
 def test_pieces_must_be_a_positive_integer(source, tmp_path, pieces):
     path, _, adler = source
     done = download(tmp_path / "p.root", path.as_uri(), SIZE, adler, pieces)
     assert done.returncode == 2
     assert "PILEUP_PIECES must be a positive integer" in done.stderr
+
+
+BROKEN_CHECKSUM = "adler32_of() { return 1; };"
+
+
+def test_checksum_tool_failure_keeps_an_existing_file(source, tmp_path):
+    _, data, adler = source
+    target = tmp_path / "pileup.root"
+    target.write_bytes(data)
+    done = download(target, (tmp_path / "missing").as_uri(), SIZE, adler, 4, BROKEN_CHECKSUM)
+    assert done.returncode == 3
+    assert "could not compute the adler32 checksum" in done.stderr
+    assert target.read_bytes() == data
+
+
+def test_checksum_tool_failure_keeps_the_pieces(source, tmp_path):
+    path, _, adler = source
+    target = tmp_path / "pileup.root"
+    done = download(target, path.as_uri(), SIZE, adler, 4, BROKEN_CHECKSUM)
+    assert done.returncode == 3
+    assert "could not compute the adler32 checksum" in done.stderr
+    assert not target.exists()
+    assert len(list(tmp_path.glob("pileup.root.part*"))) == 4
