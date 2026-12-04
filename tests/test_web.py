@@ -1,10 +1,12 @@
+import asyncio
 import re
+import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
-from temporalio.client import WorkflowExecutionStatus
+from temporalio.client import WorkflowExecutionStatus, WorkflowQueryFailedError
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -22,6 +24,15 @@ class StubHandle:
 
     async def signal(self, name, *args):
         self.client.signals.append((self.id, name, args))
+        if name in ("pause", "resume"):  # as the campaign workflow does
+            self.client.paused[self.id] = name == "pause"
+
+    async def query(self, query, *args):
+        name = getattr(query, "__name__", query)
+        self.client.queries.append((self.id, name))
+        if self.client.query_error is not None:
+            raise self.client.query_error
+        return self.client.paused.get(self.id, False)
 
     async def describe(self):
         self.client.describes.append(self.id)
@@ -35,13 +46,18 @@ class StubTemporal:
     """Records workflow starts and signals instead of talking to Temporal.
 
     statuses maps a workflow ID to the status describe() reports (default RUNNING),
-    or to "missing" for a workflow Temporal does not know.
+    or to "missing" for a workflow Temporal does not know. paused maps a workflow ID to
+    what its is_paused query answers (default False); query_error, if set, is raised by
+    every query instead.
     """
 
     def __init__(self, already_started=(), statuses=None):
         self.starts = []
         self.signals = []
         self.describes = []
+        self.queries = []
+        self.paused = {}
+        self.query_error = None
         self.already_started = set(already_started)
         self.statuses = dict(statuses or {})
 
@@ -511,6 +527,82 @@ def test_paused_badge_and_matching_button(client, seeded):
     client.post("/campaigns/demo/resume")
     html = client.get("/campaigns/demo").text
     assert "Paused" not in html and _buttons(html) == {"pause"}
+
+
+def _has_badge(html):
+    return bool(re.search(r'class="badge paused"', html))
+
+
+def test_paused_badge_follows_the_workflow_query(client, temporal, seeded, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(web_app, "_clock", lambda: now[0])
+    # Paused by a signal sent some other way (the CLI, the Temporal UI): the app sent none.
+    temporal.paused[campaign_workflow_id("demo")] = True
+    html = client.get("/campaigns/demo").text
+    assert _has_badge(html) and _buttons(html) == {"resume"}
+    assert _has_badge(client.get("/campaigns/demo/grid").text)
+    assert (campaign_workflow_id("demo"), "is_paused") in temporal.queries
+    temporal.paused[campaign_workflow_id("demo")] = False
+    now[0] += 10
+    html = client.get("/campaigns/demo/grid").text
+    assert not _has_badge(html) and _buttons(html) == {"pause"}
+    assert temporal.signals == []
+
+
+def test_paused_badge_survives_a_web_restart(settings, temporal, seeded):
+    TestClient(create_app(settings, temporal_client=temporal)).post("/campaigns/demo/pause")
+    fresh = TestClient(create_app(settings, temporal_client=temporal))
+    html = fresh.get("/campaigns/demo").text
+    assert _has_badge(html) and _buttons(html) == {"resume"}
+    assert _has_badge(fresh.get("/campaigns/demo/grid").text)
+
+
+@pytest.mark.parametrize("error", [
+    RPCError("workflow not found", RPCStatusCode.NOT_FOUND, b""),
+    RPCError("connection refused", RPCStatusCode.UNAVAILABLE, b""),
+    RPCError("deadline exceeded", RPCStatusCode.DEADLINE_EXCEEDED, b""),
+    WorkflowQueryFailedError("Query handler for 'is_paused' expected but not found"),
+    TimeoutError(),
+    RuntimeError("anything else"),
+])
+def test_page_renders_without_badge_when_the_query_fails(client, temporal, seeded, error):
+    temporal.paused[campaign_workflow_id("demo")] = True
+    temporal.query_error = error
+    r = client.get("/campaigns/demo")
+    assert r.status_code == 200
+    assert not _has_badge(r.text) and _buttons(r.text) == {"pause"}
+    assert 'class="message' not in r.text
+    r = client.get("/campaigns/demo/grid")
+    assert r.status_code == 200 and not _has_badge(r.text)
+
+
+class SlowQueryHandle(StubHandle):
+    async def query(self, query, *args):
+        await asyncio.sleep(30)
+
+
+class SlowQueryTemporal(StubTemporal):
+    def get_workflow_handle(self, workflow_id):
+        return SlowQueryHandle(self, workflow_id)
+
+
+def test_slow_query_does_not_hold_the_page(settings, seeded, monkeypatch):
+    monkeypatch.setattr(web_app, "QUERY_TIMEOUT_S", 0.2)
+    client = TestClient(create_app(settings, temporal_client=SlowQueryTemporal()))
+    start = time.monotonic()
+    r = client.get("/campaigns/demo")
+    assert time.monotonic() - start < 5
+    assert r.status_code == 200 and not _has_badge(r.text)
+
+
+@pytest.mark.parametrize("status", [S.COMPLETED, S.CANCELED, S.FAILED, "missing"])
+def test_closed_workflow_is_not_queried(settings, seeded, status):
+    client, temporal = _client_with(settings, status)
+    temporal.paused[campaign_workflow_id("demo")] = True
+    html = client.get("/campaigns/demo").text
+    client.get("/campaigns/demo/grid")
+    assert temporal.queries == []
+    assert not _has_badge(html)
 
 
 def test_actions_are_refreshed_while_polling(client, seeded):

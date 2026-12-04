@@ -1,7 +1,8 @@
 """FastAPI routes: campaign list, job grid, cell detail, and the buttons that signal Temporal.
 
 Grid contents come from the catalog. Pages also ask Temporal, briefly cached, whether the
-campaign workflow is still running; if Temporal cannot be reached they show the grid alone.
+campaign workflow is still running and, while it runs, whether it is paused (its is_paused
+query); if Temporal cannot be reached they show the grid alone.
 """
 
 import asyncio
@@ -61,6 +62,8 @@ STARTING_TIMEOUT_S = 60
 # Temporal every few seconds per open page; and how long one status request may take.
 STATUS_TTL_S = 5
 STATUS_TIMEOUT_S = 2
+# How long the is_paused query may take; with no worker running, Temporal holds it until then.
+QUERY_TIMEOUT_S = 1
 
 NAME_PATTERN = re.compile(r"[a-z0-9-]{1,40}")
 NAME_MAX = 40
@@ -364,10 +367,8 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
     starting: dict[str, float] = {}
     # Campaign workflow status from Temporal, with the clock time it was asked.
     states: dict[str, tuple[float, str | None]] = {}
-    # Whether the last pause or resume this process sent to a campaign was a pause. The
-    # workflows offer no query for it, so a pause sent by another process, or before this
-    # process started, is not shown.
-    paused: dict[str, bool] = {}
+    # Answers of the campaign workflow's is_paused query, with the clock time it was asked.
+    paused: dict[str, tuple[float, bool]] = {}
     unreachable = f"Cannot reach Temporal at {settings.temporal_address}"
 
     def render(request, template, context, status_code=200):
@@ -392,6 +393,24 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         states[name] = (_clock(), state)
         return state
 
+    async def is_paused(name: str) -> bool:
+        """The campaign workflow's is_paused query; False if it cannot be answered in time."""
+        cached = paused.get(name)
+        if cached is not None and _clock() - cached[0] < STATUS_TTL_S:
+            return cached[1]
+
+        async def query(client):
+            handle = client.get_workflow_handle(campaign_workflow_id(name))
+            return await handle.query(CampaignWorkflow.is_paused)
+
+        try:
+            answer = await temporal.call(query, QUERY_TIMEOUT_S) is True
+        except Exception as e:  # finished, not found, unreachable or slow: no badge
+            log.debug("no paused state for campaign %s: %r", name, e)
+            answer = False
+        paused[name] = (_clock(), answer)
+        return answer
+
     async def campaign_context(name: str) -> dict:
         """What the header buttons and the state banner need."""
         state = await workflow_state(name)
@@ -399,7 +418,9 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         return {
             "state": state,
             "finished": finished,
-            "paused": not finished and paused.get(name, False),
+            # Asked only of a running workflow: a closed one cannot be paused, and when the
+            # status is unknown, Temporal would not answer the query in time either.
+            "paused": state == "running" and await is_paused(name),
         }
 
     def home(request, *, form=None, error=None, status_code=200):
@@ -448,8 +469,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
             states.pop(name, None)  # the workflow may have just finished: ask again
             return await campaign_page(request, name, error=f"Temporal refused: {e.message}",
                                        status_code=409)
-        if signal_name in ("pause", "resume"):
-            paused[name] = signal_name == "pause"
+        paused.pop(name, None)  # show the workflow's answer to this signal at once
         return RedirectResponse(f"/campaigns/{name}?notice={notice}", status_code=303)
 
     @app.exception_handler(StarletteHTTPException)

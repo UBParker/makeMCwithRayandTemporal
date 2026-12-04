@@ -335,6 +335,18 @@ async def test_pause_holds_next_step(env, monkeypatch):
     assert result == {"good": 1, "needs_you": 0, "cancelled": 0}
 
 
+async def test_is_paused_query_follows_pause_and_resume(env, monkeypatch):
+    monkeypatch.setenv("MCC_FAKE_SLEEP", "1")
+    async with env.worker():
+        campaign = await env.start(jobs=1)
+        assert await campaign.query("is_paused") is False
+        await campaign.signal(CampaignWorkflow.pause)
+        assert await campaign.query("is_paused") is True
+        await campaign.signal(CampaignWorkflow.resume)
+        assert await campaign.query("is_paused") is False
+        await campaign.result()
+
+
 async def test_campaign_and_job_ids_never_collide():
     names = ["campaign", "job-1", "a-job-1", "campaign-job-1", "job", "a"]
     campaign_ids = {campaign_workflow_id(n) for n in names}

@@ -201,3 +201,8 @@ class CampaignWorkflow:
     async def resume(self) -> None:
         self._paused = False
         await asyncio.gather(*(self._tell(h, JobWorkflow.resume) for h in self._jobs))
+
+    @workflow.query
+    def is_paused(self) -> bool:
+        """Whether the last pause or resume signal was a pause; the web page shows it."""
+        return self._paused
