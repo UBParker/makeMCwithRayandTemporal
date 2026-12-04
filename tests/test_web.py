@@ -3,6 +3,7 @@ import re
 import pytest
 from fastapi.testclient import TestClient
 from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.service import RPCError, RPCStatusCode
 
 from mccampaign.catalog import Catalog
 from mccampaign.config import Settings
@@ -319,3 +320,66 @@ def test_running_cell_shows_elapsed_minutes(client, catalog):
     html = client.get("/campaigns/demo/grid").text
     assert "▶ running" in html
     assert "running for 0 min" in html
+
+
+class RefusingTemporal(StubTemporal):
+    """Temporal that answers every call with a non-retryable RPC error."""
+
+    async def start_workflow(self, workflow, arg, *, id, task_queue):
+        raise RPCError("namespace not found", RPCStatusCode.NOT_FOUND, b"")
+
+    def get_workflow_handle(self, workflow_id):
+        class Handle:
+            async def signal(self, name, *args):
+                raise RPCError("workflow execution already completed", RPCStatusCode.NOT_FOUND,
+                               b"")
+
+        return Handle()
+
+
+def test_create_campaign_shows_temporal_refusal(settings):
+    client = TestClient(create_app(settings, temporal_client=RefusingTemporal()))
+    form = {"name": "new-one", "recipe": "fake", "jobs": "1", "events_per_job": "5"}
+    r = client.post("/campaigns", data=form, follow_redirects=False)
+    assert r.status_code == 409
+    assert "Temporal refused: namespace not found" in r.text
+    assert '<form method="post" action="/campaigns"' in r.text
+
+
+def test_signal_shows_temporal_refusal(settings, seeded):
+    client = TestClient(create_app(settings, temporal_client=RefusingTemporal()))
+    r = client.post("/campaigns/demo/pause", follow_redirects=False)
+    assert r.status_code == 409
+    assert "Temporal refused: workflow execution already completed" in r.text
+
+
+def test_starting_page_stops_polling_after_60_seconds(client, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(web_app, "_clock", lambda: now[0])
+    client.post(
+        "/campaigns", data={"name": "slow", "recipe": "fake", "jobs": "1", "events_per_job": "5"}
+    )
+    now[0] += 59
+    assert 'http-equiv="refresh"' in client.get("/campaigns/slow").text
+    now[0] += 2
+    r = client.get("/campaigns/slow")
+    assert r.status_code == 200
+    assert 'http-equiv="refresh"' not in r.text
+    assert ("This campaign has not appeared after 60 seconds. Check the Temporal page."
+            in re.sub(r"<[^>]+>", "", r.text))
+    assert 'href="http://localhost:8233/namespaces/default/workflows/campaign-slow"' in r.text
+
+
+class ForbiddenCatalog:
+    def __getattr__(self, attr):
+        raise AssertionError(f"catalog.{attr} used for an invalid name")
+
+
+def test_invalid_names_are_404_before_catalog_or_temporal(settings, temporal, monkeypatch):
+    monkeypatch.setattr(web_app, "Catalog", lambda url: ForbiddenCatalog())
+    client = TestClient(create_app(settings, temporal_client=temporal))
+    assert client.get("/campaigns/Bad_Name").status_code == 404
+    assert client.get("/campaigns/Bad_Name/jobs/1/steps/generate").status_code == 404
+    assert client.post("/campaigns/Bad_Name/pause").status_code == 404
+    assert client.post("/campaigns/Bad_Name/jobs/1/steps/generate/retry").status_code == 404
+    assert temporal.signals == []

@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ name }}{% endblock %}
 {% block head %}
-{% if starting %}<meta http-equiv="refresh" content="{{ refresh_s }}">{% endif %}
+{% if starting and not stalled %}<meta http-equiv="refresh" content="{{ refresh_s }}">{% endif %}
 {% endblock %}
 {% block heading %}Campaign: {{ name }}{% endblock %}
 {% block actions %}
@@ -12,7 +12,9 @@
 <a class="btn" href="/">New campaign</a>
 {% endblock %}
 {% block content %}
-{% if starting %}
+{% if starting and stalled %}
+<p class="message error" role="alert">This campaign has not appeared after {{ timeout_s }} seconds. Check the <a href="{{ TEMPORAL_UI }}/namespaces/default/workflows/campaign-{{ name }}">Temporal page</a>.</p>
+{% elif starting %}
 <p class="message" role="status">Starting campaign {{ name }}. This page reloads every {{ refresh_s }} seconds until the first records arrive.</p>
 {% else %}
 {% if error %}<p class="message error" role="alert">{{ error }}</p>{% endif %}

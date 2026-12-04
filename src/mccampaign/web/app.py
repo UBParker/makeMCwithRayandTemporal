@@ -7,6 +7,7 @@ import asyncio
 import os
 import re
 import secrets
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -49,6 +50,7 @@ TEMPORAL_UI = "http://localhost:8233"
 RAY_UI = "http://localhost:8265"
 GRID_POLL = "every 3s"
 STARTING_REFRESH_S = 2
+STARTING_TIMEOUT_S = 60
 
 NAME_PATTERN = re.compile(r"[a-z0-9-]{1,40}")
 MAX_JOBS = 500
@@ -61,6 +63,10 @@ NOTICES = {
     "retry": "Retry sent.",
     "cancel": "Cancel sent: the job's running step is stopped.",
 }
+
+
+# Seconds on a monotonic clock; tests replace it to age a start request.
+_clock = time.monotonic
 
 
 def load_default_settings() -> Settings:
@@ -316,8 +322,9 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
     templates = _templates()
     catalog = Catalog(settings.catalog_url)
     temporal = _Temporal(settings.temporal_address, temporal_client)
-    # Campaigns this process started whose workflow has not written the catalog row yet.
-    starting: set[str] = set()
+    # Campaigns this process started whose workflow has not written the catalog row yet,
+    # with the clock time of the start request.
+    starting: dict[str, float] = {}
     unreachable = f"Cannot reach Temporal at {settings.temporal_address}"
 
     def render(request, template, context, status_code=200):
@@ -337,12 +344,20 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         if view is None:
             if name not in starting:
                 raise HTTPException(404, f"no campaign named {name}")
-            return render(request, "campaign.html", {"name": name, "starting": True,
-                                                     "refresh_s": STARTING_REFRESH_S})
-        starting.discard(name)
+            stalled = _clock() - starting[name] > STARTING_TIMEOUT_S
+            return render(request, "campaign.html", {
+                "name": name, "starting": True, "stalled": stalled,
+                "refresh_s": STARTING_REFRESH_S, "timeout_s": STARTING_TIMEOUT_S,
+            })
+        starting.pop(name, None)
         context = {"name": name, "starting": False, "view": view, "error": error,
                    "notice": NOTICES.get(notice)}
         return render(request, "campaign.html", context, status_code)
+
+    def check_name(name: str) -> None:
+        """404 for a name no campaign could have, before the catalog or Temporal is asked."""
+        if not NAME_PATTERN.fullmatch(name):
+            raise HTTPException(404, "not a campaign name")
 
     def require_campaign(name: str) -> None:
         if catalog.get_campaign(name) is None:
@@ -410,15 +425,20 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
             return home(request, form=form, error=taken, status_code=409)
         except TemporalUnavailable:
             return home(request, form=form, error=unreachable, status_code=503)
-        starting.add(name)
+        except RPCError as e:
+            return home(request, form=form, error=f"Temporal refused: {e.message}",
+                        status_code=409)
+        starting[name] = _clock()
         return RedirectResponse(f"/campaigns/{name}", status_code=303)
 
     @app.get("/campaigns/{name}", response_class=HTMLResponse)
     def show_campaign(request: Request, name: str, notice: str | None = None):
+        check_name(name)
         return campaign_page(request, name, notice=notice)
 
     @app.get("/campaigns/{name}/grid", response_class=HTMLResponse)
     def grid(request: Request, name: str):
+        check_name(name)
         view = campaign_view(catalog, settings, name)
         if view is None:
             if name not in starting:
@@ -428,6 +448,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
 
     @app.get("/campaigns/{name}/jobs/{job}/steps/{step}", response_class=HTMLResponse)
     def cell_detail(request: Request, name: str, job: int, step: str):
+        check_name(name)
         detail = cell_view(catalog, settings, name, job, step)
         if detail is None:
             raise HTTPException(404, "no such cell")
@@ -437,6 +458,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
 
     @app.post("/campaigns/{name}/jobs/{job}/steps/{step}/retry", response_class=HTMLResponse)
     async def retry(request: Request, name: str, job: int, step: str):
+        check_name(name)
         if cell_view(catalog, settings, name, job, step) is None:
             raise HTTPException(404, "no such cell")
         return await signal(request, name, job_workflow_id(name, job), "retry_step", step,
@@ -444,6 +466,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
 
     @app.post("/campaigns/{name}/jobs/{job}/cancel", response_class=HTMLResponse)
     async def cancel(request: Request, name: str, job: int):
+        check_name(name)
         campaign = catalog.get_campaign(name)
         if campaign is None or not 1 <= job <= campaign.jobs:
             raise HTTPException(404, "no such job")
@@ -452,11 +475,13 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
 
     @app.post("/campaigns/{name}/pause", response_class=HTMLResponse)
     async def pause(request: Request, name: str):
+        check_name(name)
         require_campaign(name)
         return await signal(request, name, campaign_workflow_id(name), "pause", notice="pause")
 
     @app.post("/campaigns/{name}/resume", response_class=HTMLResponse)
     async def resume(request: Request, name: str):
+        check_name(name)
         require_campaign(name)
         return await signal(request, name, campaign_workflow_id(name), "resume", notice="resume")
 
