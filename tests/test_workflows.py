@@ -20,6 +20,7 @@ from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from mccampaign import activities
 from mccampaign.catalog import AttemptRow, Catalog
 from mccampaign.config import Settings
+from mccampaign.runner import RunnerUnavailable
 from mccampaign.worker import build_worker
 from mccampaign.workflows import (
     CampaignInput,
@@ -189,6 +190,23 @@ async def test_cancel_job(env):
     assert result == {"good": 0, "needs_you": 0, "cancelled": 1}
     assert env.flags() == {(1, s): "cancelled" for s in STEPS}
     assert len(env.attempts(1, "generate")) == 3
+
+
+async def test_runner_unavailable_goes_straight_to_needs_you(env, monkeypatch):
+    @ray.remote(max_retries=0)
+    def docker_down():
+        raise RunnerUnavailable("Docker is not running: x")
+
+    monkeypatch.setattr(activities, "submit_step", lambda req, runner: docker_down.remote())
+    async with env.worker():
+        await env.start(jobs=1)
+        await wait_until(lambda: env.flags() == {(1, "generate"): "needs_you"}, "needs_you flag")
+        generate = env.attempts(1, "generate")
+        assert [(a.attempt, a.ok, a.error) for a in generate] == [
+            (1, False, "Docker is not running: x")
+        ]
+        await env.job(1).signal(JobWorkflow.cancel_job)
+        assert await env.job(1).result() == "cancelled"
 
 
 async def test_existing_output_is_reused(env):

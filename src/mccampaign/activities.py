@@ -14,7 +14,7 @@ from mccampaign.checks import campaign_checks, job_checks
 from mccampaign.config import Settings, load_settings
 from mccampaign.execution import cancel_step, cleanup_step, submit_step
 from mccampaign.recipe import Recipe, load_recipe, recipe_hash
-from mccampaign.runner import StepRequest, StepResult
+from mccampaign.runner import RunnerUnavailable, StepRequest, StepResult
 from mccampaign.seeds import derive_seed, first_event
 from mccampaign.storage import Storage
 
@@ -165,10 +165,44 @@ async def run_step(
         first_event=first_event(job),
         attempt=activity.info().attempt,
     )
+    await asyncio.to_thread(_close_open_attempts, ctx, req)
     if await asyncio.to_thread(_reuse_or_adopt, ctx, recipe, req):
         return
     attempt_id = await asyncio.to_thread(_prepare_attempt, ctx, req)
     await _run_attempt(ctx, recipe, req, attempt_id)
+
+
+def _close_open_attempts(ctx: _Context, req: StepRequest) -> None:
+    """Finish attempt rows of this step left open by a worker that stopped.
+
+    Temporal runs one attempt of a step at a time, so any open row is dead. It counts as
+    good if every output is recorded against it and verified, otherwise as abandoned.
+    """
+    for attempt in ctx.catalog.attempts(req.campaign):
+        if (attempt.job, attempt.step, attempt.ok) != (req.job, req.step.name, None):
+            continue
+        ok = _outputs_verified(ctx, req, attempt.id)
+        ctx.catalog.finish_attempt(
+            attempt.id,
+            ok=ok,
+            wall_s=0.0,
+            cpu_s=0.0,
+            error=None if ok else "abandoned: its worker stopped before the step finished",
+            log_tail="",
+        )
+
+
+def _outputs_verified(ctx: _Context, req: StepRequest, attempt_id: int) -> bool:
+    if not req.step.outputs:
+        return False
+    for name in req.step.outputs:
+        artifact = ctx.catalog.get_artifact(req.campaign, req.job, name)
+        path = ctx.storage.path(req.campaign, req.job, name)
+        if artifact is None or artifact.attempt_id != attempt_id or not ctx.storage.exists(path):
+            return False
+        if artifact.checksum != ctx.storage.checksum(path):
+            return False
+    return True
 
 
 def _reuse_or_adopt(ctx: _Context, recipe: Recipe, req: StepRequest) -> bool:
@@ -209,16 +243,6 @@ def _reuse_or_adopt(ctx: _Context, recipe: Recipe, req: StepRequest) -> bool:
 def _prepare_attempt(ctx: _Context, req: StepRequest) -> int:
     """Clear what earlier attempts left behind, then record the new attempt."""
     cleanup_step(req.campaign, req.job, req.step.name, ctx.settings.runner)
-    for attempt in ctx.catalog.attempts(req.campaign):
-        if (attempt.job, attempt.step, attempt.ok) == (req.job, req.step.name, None):
-            ctx.catalog.finish_attempt(
-                attempt.id,
-                ok=False,
-                wall_s=0.0,
-                cpu_s=0.0,
-                error="abandoned: its worker stopped before the step finished",
-                log_tail="",
-            )
     for name in req.step.outputs:
         final = ctx.storage.path(req.campaign, req.job, name)
         for stale in ctx.storage.fs.glob(f"{final}.part*"):
@@ -232,36 +256,57 @@ async def _run_attempt(ctx: _Context, recipe: Recipe, req: StepRequest, attempt_
     ref = submit_step(req, runner)
     try:
         result = await _wait_with_heartbeats(ref)
-        await asyncio.to_thread(_commit_outputs, ctx, recipe, req, attempt_id, result)
     except asyncio.CancelledError:
         # Cancelled by the job, or by a worker shutting down (Temporal then retries the step).
         await asyncio.to_thread(cancel_step, ref, req, runner)
         details = activity.cancellation_details()
         reason = "worker shut down" if details and details.worker_shutdown else "cancelled"
-        await asyncio.to_thread(
-            ctx.catalog.finish_attempt,
-            attempt_id,
-            ok=False,
-            wall_s=time.monotonic() - started,
-            cpu_s=0.0,
-            error=reason,
-            log_tail="",
-        )
+        await _finish_failed(ctx, attempt_id, started, reason, "")
         raise
     except Exception as e:
-        cause = e.cause if isinstance(e, RayTaskError) and e.cause is not None else e
-        error, _, log_tail = str(cause).partition("\n")
-        await asyncio.to_thread(
-            ctx.catalog.finish_attempt,
-            attempt_id,
-            ok=False,
-            wall_s=time.monotonic() - started,
-            cpu_s=0.0,
-            error=error or type(cause).__name__,
-            log_tail=log_tail,
-        )
-        # Typed with the runner's exception name, which the retry policy matches on.
-        raise ApplicationError(error, type=type(cause).__name__) from None
+        raise await _failure(ctx, attempt_id, started, e) from None
+    # Shielded: a cancel that arrives mid-commit waits for it, so the attempt row is
+    # finished once, by whichever outcome the commit had.
+    commit = asyncio.ensure_future(
+        asyncio.to_thread(_commit_outputs, ctx, recipe, req, attempt_id, result)
+    )
+    try:
+        await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        await asyncio.wait({commit})
+        if commit.exception() is not None:
+            await _failure(ctx, attempt_id, started, commit.exception())
+        raise
+    except Exception as e:
+        raise await _failure(ctx, attempt_id, started, e) from None
+
+
+async def _finish_failed(
+    ctx: _Context, attempt_id: int, started: float, error: str, log_tail: str
+) -> None:
+    await asyncio.to_thread(
+        ctx.catalog.finish_attempt,
+        attempt_id,
+        ok=False,
+        wall_s=time.monotonic() - started,
+        cpu_s=0.0,
+        error=error,
+        log_tail=log_tail,
+    )
+
+
+async def _failure(
+    ctx: _Context, attempt_id: int, started: float, exc: BaseException
+) -> ApplicationError:
+    """Record the failed attempt; return the error to raise to Temporal."""
+    cause = exc.cause if isinstance(exc, RayTaskError) and exc.cause is not None else exc
+    error, _, log_tail = str(cause).partition("\n")
+    error = error or type(cause).__name__
+    await _finish_failed(ctx, attempt_id, started, error, log_tail)
+    # Typed with the runner's exception name, which the retry policy matches on.
+    return ApplicationError(
+        error, type=type(cause).__name__, non_retryable=isinstance(cause, RunnerUnavailable)
+    )
 
 
 async def _wait_with_heartbeats(ref) -> StepResult:
