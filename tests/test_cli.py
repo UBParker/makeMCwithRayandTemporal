@@ -1,6 +1,10 @@
 """The mcc command: help, paths, `up` without Temporal, and demo-kill on the fake runner."""
 
 import asyncio
+import os
+import socket
+import subprocess
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -119,3 +123,90 @@ async def test_demo_kill_fake_runner_triggers_retry(env, tmp_path, monkeypatch, 
     assert generate[0].error == "killed"
     assert not (env.campaign_dir / "job-1" / KILL_FILE).exists()
 
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_taken_web_port_is_reported(capsys):
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        port = held.getsockname()[1]
+        with pytest.raises(SystemExit) as done:
+            cli.check_ports_free([(free_port(), "the Temporal UI"), (port, None)])
+    assert done.value.code == (
+        f"port {port} is already in use; pass --port or stop the process using it"
+    )  # a string exit code means exit status 1
+
+
+def test_taken_temporal_port_names_it():
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))  # bound, not listening: still taken
+        port = held.getsockname()[1]
+        with pytest.raises(SystemExit) as done:
+            cli.check_ports_free([(port, "the Temporal server")])
+    assert done.value.code == (
+        f"port {port} (the Temporal server) is already in use; stop the process using it"
+    )
+
+
+def test_up_starts_nothing_when_a_port_is_taken(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setattr(cli, "TEMPORAL_UI_PORT", free_port())  # 8233 may be in use here
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda *a, **k: pytest.fail("started a process")
+    )
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen()
+        port = held.getsockname()[1]
+        settings = Settings(
+            storage_root=str(tmp_path / "campaigns"),
+            catalog_url=f"sqlite:///{tmp_path}/c.db",
+            temporal_address=f"localhost:{free_port()}",
+        )
+        config = write_config(tmp_path, settings)
+        with pytest.raises(SystemExit, match=f"port {port} is already in use"):
+            cli.main(["up", "--port", str(port), "--config", config])
+
+
+def test_stop_kills_the_whole_process_group(monkeypatch):
+    monkeypatch.setattr(cli, "STOP_TIMEOUT_S", 0.5)
+    # A child that ignores Ctrl-C and has a child of its own.
+    proc = subprocess.Popen(
+        ["/bin/bash", "-c", 'trap "" INT; sleep 60 & echo $!; wait'],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    grandchild = int(proc.stdout.readline())
+    cli._stop([("stubborn", proc)])
+    assert proc.poll() is not None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the grandchild survived")
+    proc.stdout.close()
+
+
+def test_demo_kill_docker_failure_exits_nonzero(tmp_path, monkeypatch):
+    settings = Settings(
+        storage_root=str(tmp_path / "campaigns"),
+        catalog_url=f"sqlite:///{tmp_path}/c.db",
+        runner="docker",
+    )
+    catalog = Catalog(settings.catalog_url)
+    catalog.create_campaign("real", "qcd-2012", "h", "img", 1, 2, 1)
+    catalog.start_attempt("real", 1, "generate", 1, 7)
+    monkeypatch.setattr(cli, "_docker", lambda *args: None)
+    with pytest.raises(SystemExit, match="docker kill mcc-real-j1-generate-a1 failed"):
+        cli.main(["demo-kill", "--campaign", "real", "--config", write_config(tmp_path, settings)])

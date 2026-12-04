@@ -88,6 +88,34 @@ def run_web(settings: Settings, port: int) -> None:
 # mcc up.
 
 
+def port_in_use(port: int) -> bool:
+    """True if something listens on 127.0.0.1:port or the port cannot be bound there."""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        return True
+    except OSError:
+        pass
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return True
+    return False
+
+
+def check_ports_free(ports: list[tuple[int, str | None]]) -> None:
+    """Exit with a message naming the first port, (port, what) pairs, that is taken.
+
+    `what` names a Temporal port; None means the web app's port, which --port changes.
+    """
+    for port, what in ports:
+        if not port_in_use(port):
+            continue
+        if what is None:
+            sys.exit(f"port {port} is already in use; pass --port or stop the process using it")
+        sys.exit(f"port {port} ({what}) is already in use; stop the process using it")
+
+
 def _wait_for_port(port: int, proc: subprocess.Popen, what: str) -> None:
     deadline = time.monotonic() + STARTUP_TIMEOUT_S
     while time.monotonic() < deadline:
@@ -101,8 +129,17 @@ def _wait_for_port(port: int, proc: subprocess.Popen, what: str) -> None:
     sys.exit(f"{what} did not open port {port} within {STARTUP_TIMEOUT_S}s")
 
 
+def _kill_group(proc: subprocess.Popen, sig: int) -> None:
+    """Signal the child's whole process group (each child leads its own session)."""
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _stop(procs: list[tuple[str, subprocess.Popen]]) -> None:
-    """Ask each process to stop (Ctrl-C), newest first, then kill what is left."""
+    """Ask each child to stop (as Ctrl-C would), newest first; after the grace period,
+    kill its whole process group, so helpers such as Ray's are not left behind."""
     for _, proc in reversed(procs):
         if proc.poll() is None:
             proc.send_signal(signal.SIGINT)
@@ -111,7 +148,7 @@ def _stop(procs: list[tuple[str, subprocess.Popen]]) -> None:
         try:
             proc.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _kill_group(proc, signal.SIGKILL)
             proc.wait()
 
 
@@ -121,23 +158,37 @@ def up(config: str | None, web_port: int) -> None:
         sys.exit("The Temporal CLI is not installed. Install it with: brew install temporal")
     settings = load(config)
     port = int(settings.temporal_address.rsplit(":", 1)[1])
+    # Checked first, so a port answered by some other program is never taken for ours.
+    check_ports_free([
+        (port, "the Temporal server"),
+        (TEMPORAL_UI_PORT, "the Temporal UI"),
+        (web_port, None),
+    ])
     TEMPORAL_DB.parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "MCC_CONFIG": os.path.abspath(config_path(config))}
     me = [sys.executable, "-m", "mccampaign.cli"]
     procs: list[tuple[str, subprocess.Popen]] = []
+
+    def start(name: str, args: list[str], **kwargs) -> subprocess.Popen:
+        # A session of its own: a terminal Ctrl-C reaches only mcc, which stops the children.
+        proc = subprocess.Popen(args, cwd=REPO_ROOT, start_new_session=True, **kwargs)
+        procs.append((name, proc))
+        return proc
+
     try:
-        procs.append(("temporal", subprocess.Popen(
-            [temporal, "server", "start-dev", "--port", str(port),
-             "--ui-port", str(TEMPORAL_UI_PORT), "--db-filename", str(TEMPORAL_DB),
-             "--log-level", "error"],
-            cwd=REPO_ROOT,
-        )))
-        _wait_for_port(port, procs[0][1], "temporal")
-        procs.append(("worker", subprocess.Popen([*me, "worker"], cwd=REPO_ROOT, env=env)))
-        procs.append(("web", subprocess.Popen(
-            [*me, "web", "--port", str(web_port)], cwd=REPO_ROOT, env=env
-        )))
-        _wait_for_port(web_port, procs[2][1], "web app")
+        temporal_proc = start("temporal", [
+            temporal, "server", "start-dev", "--port", str(port),
+            "--ui-port", str(TEMPORAL_UI_PORT), "--db-filename", str(TEMPORAL_DB),
+            "--log-level", "error",
+        ])
+        _wait_for_port(port, temporal_proc, "temporal")
+        _wait_for_port(TEMPORAL_UI_PORT, temporal_proc, "the Temporal UI")
+        start("worker", [*me, "worker"], env=env)
+        web = start("web", [*me, "web", "--port", str(web_port)], env=env)
+        _wait_for_port(web_port, web, "web app")
+        for name, proc in procs:
+            if proc.poll() is not None:
+                sys.exit(f"{name} exited with code {proc.returncode} while starting")
         print(
             f"\nmcc is up (runner: {settings.runner}).\n"
             f"  Campaigns:   http://localhost:{web_port}\n"
@@ -177,8 +228,7 @@ def demo_kill(config: str | None, campaign: str) -> None:
     if settings.runner == "docker":
         name = container_prefix(campaign, target.job, target.step) + str(target.attempt)
         if _docker("kill", name) is None:
-            print(f"docker kill {name} failed; the container may have just finished")
-            return
+            sys.exit(f"docker kill {name} failed; the container may have just finished")
     else:
         workdir = Storage(settings.storage_root).job_dir(campaign, target.job)
         request_kill(workdir, target.step, target.attempt)

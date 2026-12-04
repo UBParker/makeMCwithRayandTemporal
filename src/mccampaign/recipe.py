@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 
 import yaml
@@ -31,7 +32,13 @@ class Recipe:
     mounts: tuple[str, ...] = ()
 
 
+# Step names go into container names, folder names and URLs.
+STEP_NAME = re.compile(r"[a-z0-9_-]+")
+
+
 def _step_from_dict(d: dict) -> Step:
+    if not isinstance(d["name"], str) or not STEP_NAME.fullmatch(d["name"]):
+        raise ValueError(f"step name {d['name']!r} must match [a-z0-9_-]+")
     return Step(
         name=d["name"],
         command=d["command"],

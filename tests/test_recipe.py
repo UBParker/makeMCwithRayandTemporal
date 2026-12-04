@@ -119,3 +119,24 @@ steps:
     )
     with pytest.raises(ValueError, match="mount"):
         load_recipe(str(path))
+
+
+@pytest.mark.parametrize("name", ["Generate", "gen step", "../x", "gen.1", ""])
+def test_recipe_rejects_a_bad_step_name(tmp_path, name):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        f"""
+name: bad
+image: none
+final_output: out.npz
+steps:
+  - name: "{name}"
+    command: "make out.npz"
+    outputs: [out.npz]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+"""
+    )
+    with pytest.raises(ValueError, match=r"step name .* must match"):
+        load_recipe(str(path))
