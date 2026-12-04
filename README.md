@@ -79,7 +79,7 @@ MCC_FAKE_SLEEP=30 uv run mcc up
 uv run mcc demo-kill --campaign demo
 ```
 
-`demo-kill` prints which job and step it killed. That cell turns purple (`↻ retry 2 of 3`), then green once Temporal's second attempt succeeds, and the "automatic retries" tile counts it. With the fake runner the kill is a `KILL` file the runner polls for; with the Docker runner it is `docker kill` on the step's container.
+`demo-kill` prints which job and step it killed. That cell turns purple (`↻ retry 2 of 3`) within a few seconds. Temporal starts the second attempt 5 s after the kill, and the "automatic retries" tile counts it from then on (the tile reads "automatic retry" while the count is 1). The cell turns green when that attempt succeeds. With the fake runner the kill is a `KILL` file the runner polls for; with the Docker runner it is `docker kill` on the step's container.
 
 To cancel a job instead, click one of its running cells and press Cancel: the running step stops within a few seconds, writes no output, and the job's remaining cells show cancelled.
 
@@ -92,7 +92,9 @@ echo "2 reconstruct 3" > data/campaigns/demo2/FAIL
 
 Job 2's reconstruct step fails all 3 attempts and its cell turns red (`✕ failed 3 of 3`). The rest of job 2 waits; other jobs carry on. Delete the `FAIL` file, click the cell, and press Retry: the job continues from that step. Cancel stops the job instead.
 
-<!-- recording: failure demo -->
+![Failure demo](docs/failure-demo.gif)
+
+*A real run with the fake runner, which sleeps instead of running the CMS software, sped up 6 times: a campaign of 6 jobs with 30 s steps, `mcc demo-kill` stops job 6's reconstruct step, the cell turns purple, the second attempt succeeds, the retry tile counts it, and the campaign finishes.*
 
 The kill and the cancel were run by hand with the commands above (6 jobs, 30 s steps) while writing this README. The `FAIL` file case was not run by hand; the same sequence (fail 3 times, clear the file, retry signal, job finishes) is the test `test_needs_you_then_manual_retry` in `tests/test_workflows.py`.
 
