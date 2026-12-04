@@ -169,17 +169,25 @@ def _per_event(value: float) -> str:
     return f"{value:.2g}"
 
 
-def _cost_line(summary: dict | None) -> dict:
+ESTIMATE_NOTE = ("Estimated figures include failed attempts and use wall time where CPU time "
+                 "was not recorded.")
+
+
+def _cost_line(summary: dict | None, closed: bool) -> dict:
+    """The cost line; "so far" unless the workflow is known closed and no step is open."""
     if summary is None:
-        return {"label": "Cost:", "text": "recipe file not found", "parts": []}
+        return {"label": "Cost:", "text": "recipe file not found", "parts": [], "note": None}
     if summary["cpu_s_per_event"] is None:
-        return {"label": "Cost:", "text": "no events yet", "parts": []}
-    label = "Cost so far (estimated):" if summary["estimated"] else "Cost so far:"
+        return {"label": "Cost:", "text": "no events yet", "parts": [], "note": None}
+    label = "Cost" if closed and not summary["unfinished"] else "Cost so far"
+    if summary["estimated"]:
+        label += " (estimated)"
     parts = [f"{step} {_percent(f)}" for step, f in summary["by_step"].items()]
     return {
-        "label": label,
+        "label": label + ":",
         "text": f"{_per_event(summary['cpu_s_per_event'])} CPU-seconds per event",
         "parts": parts,
+        "note": ESTIMATE_NOTE if summary["estimated"] else None,
     }
 
 
@@ -189,8 +197,14 @@ def _checks_mark(results: list[bool]) -> str:
     return "pass" if all(results) else "look"
 
 
-def campaign_view(catalog: Catalog, settings: Settings, name: str) -> dict | None:
-    """Everything the grid fragment shows for one campaign, or None if it is not recorded."""
+def campaign_view(
+    catalog: Catalog, settings: Settings, name: str, closed: bool = False
+) -> dict | None:
+    """Everything the grid fragment shows for one campaign, or None if it is not recorded.
+
+    closed: Temporal says the campaign workflow has finished, so the cost is final once
+    no attempt is open.
+    """
     campaign = catalog.get_campaign(name)
     if campaign is None:
         return None
@@ -253,7 +267,7 @@ def campaign_view(catalog: Catalog, settings: Settings, name: str) -> dict | Non
         "campaign_checks": [
             {"name": c.name, "mark": "pass" if c.ok else "look"} for c in checks if c.job is None
         ],
-        "cost": _cost_line(summary),
+        "cost": _cost_line(summary, closed),
     }
 
 
@@ -307,6 +321,8 @@ _STATES = {
     WorkflowExecutionStatus.TIMED_OUT: "failed",
 }
 FINISHED_STATES = {"completed", "cancelled", "failed", "missing"}
+# States in which Temporal says the workflow has closed; "missing" is not known to be.
+CLOSED_STATES = {"completed", "cancelled", "failed"}
 
 
 class TemporalUnavailable(Exception):
@@ -435,8 +451,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         return render(request, "campaigns.html", context, status_code)
 
     async def campaign_page(request, name, *, error=None, notice=None, status_code=200):
-        view = campaign_view(catalog, settings, name)
-        if view is None:
+        if catalog.get_campaign(name) is None:
             if name not in starting:
                 raise HTTPException(404, f"No campaign named {name}.")
             stalled = _clock() - starting[name] > STARTING_TIMEOUT_S
@@ -446,8 +461,11 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
                 "refresh_s": STARTING_REFRESH_S, "timeout_s": STARTING_TIMEOUT_S,
             })
         starting.pop(name, None)
+        state_context = await campaign_context(name)
+        view = campaign_view(catalog, settings, name,
+                             closed=state_context["state"] in CLOSED_STATES)
         context = {"name": name, "starting": False, "view": view, "error": error,
-                   "notice": NOTICES.get(notice), **await campaign_context(name)}
+                   "notice": NOTICES.get(notice), **state_context}
         return render(request, "campaign.html", context, status_code)
 
     def check_name(name: str) -> None:
@@ -553,13 +571,15 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
     @app.get("/campaigns/{name}/grid", response_class=HTMLResponse)
     async def grid(request: Request, name: str):
         check_name(name)
-        view = campaign_view(catalog, settings, name)
-        if view is None:
+        if catalog.get_campaign(name) is None:
             if name not in starting:
                 raise HTTPException(404, f"No campaign named {name}.")
             return HTMLResponse("<p>Starting…</p>")
+        state_context = await campaign_context(name)
+        view = campaign_view(catalog, settings, name,
+                             closed=state_context["state"] in CLOSED_STATES)
         return render(request, "_grid.html", {"name": name, "view": view, "oob": True,
-                                              **await campaign_context(name)})
+                                              **state_context})
 
     @app.get("/campaigns/{name}/jobs/{job}/steps/{step}", response_class=HTMLResponse)
     async def cell_detail(request: Request, name: str, job: int, step: str):

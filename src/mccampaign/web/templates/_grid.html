@@ -56,7 +56,7 @@
 </div>
 
 
-<div class="cost"><b>{{ view.cost.label }}</b> {{ view.cost.text }}{% for part in view.cost.parts %} &nbsp;·&nbsp; {{ part }}{% endfor %}</div>
+<div class="cost"><b>{{ view.cost.label }}</b> {{ view.cost.text }}{% for part in view.cost.parts %} &nbsp;·&nbsp; {{ part }}{% endfor %}{% if view.cost.note %} <span class="muted">{{ view.cost.note }}</span>{% endif %}</div>
 
 {% if view.campaign_checks %}
 <div class="campaign-checks">

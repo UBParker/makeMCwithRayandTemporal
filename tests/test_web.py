@@ -230,12 +230,22 @@ def test_cost_line(client, seeded):
     assert "estimated" not in text
 
 
+ESTIMATE_NOTE = ("Estimated figures include failed attempts and use wall time where CPU time "
+                 "was not recorded.")
+
+
 def test_cost_line_estimated_and_no_events(client, catalog):
     catalog.create_campaign("demo", "fake", "hash", "none", jobs=1, events_per_job=10, seed=7)
     _attempt(catalog, 1, "generate", 1, ok=False, wall_s=30.0, cpu_s=0.0)
     assert "Cost: no events yet" in _text(client.get("/campaigns/demo").text)
     _good_job(catalog, 1)
-    assert "Cost so far (estimated):" in _text(client.get("/campaigns/demo").text)
+    text = _text(client.get("/campaigns/demo").text)
+    assert "Cost so far (estimated):" in text
+    assert ESTIMATE_NOTE in text
+
+
+def test_cost_line_without_estimates_has_no_note(client, seeded):
+    assert "Estimated figures" not in _text(client.get("/campaigns/demo").text)
 
 
 def test_create_campaign_starts_workflow(client, temporal):
@@ -366,6 +376,17 @@ def test_running_cell_shows_elapsed_minutes(client, catalog):
     html = client.get("/campaigns/demo/grid").text
     assert "▶ running" in html
     assert "running for 0 min" in html
+
+
+class UnreachableTemporal(StubTemporal):
+    """Temporal that cannot be reached: every call fails as UNAVAILABLE."""
+
+    def get_workflow_handle(self, workflow_id):
+        class Handle:
+            async def describe(self):
+                raise RPCError("connection refused", RPCStatusCode.UNAVAILABLE, b"")
+
+        return Handle()
 
 
 class RefusingTemporal(StubTemporal):
@@ -616,6 +637,48 @@ def test_closed_workflow_is_not_queried(settings, seeded, status):
 def test_actions_are_refreshed_while_polling(client, seeded):
     html = client.get("/campaigns/demo/grid").text
     assert re.search(r'id="campaign-actions"[^>]*hx-swap-oob="true"', html)
+
+
+def _finished_one_job(catalog, *, failed_first=False):
+    catalog.create_campaign("demo", "fake", "hash", "none", jobs=1, events_per_job=10, seed=7)
+    if failed_first:
+        _attempt(catalog, 1, "generate", 1, ok=False, wall_s=30.0, cpu_s=0.0)
+    _good_job(catalog, 1)
+
+
+@pytest.mark.parametrize("status", [S.COMPLETED, S.CANCELED, S.FAILED, S.TERMINATED])
+def test_cost_line_of_a_closed_campaign_is_not_so_far(settings, catalog, status):
+    _finished_one_job(catalog)
+    client, _ = _client_with(settings, status)
+    for path in ("/campaigns/demo", "/campaigns/demo/grid"):
+        text = _text(client.get(path).text)
+        assert re.search(r"Cost: [\d.]+ CPU-seconds per event", text)
+        assert "so far" not in text
+
+
+def test_cost_line_of_a_closed_campaign_keeps_estimated(settings, catalog):
+    _finished_one_job(catalog, failed_first=True)
+    client, _ = _client_with(settings, S.COMPLETED)
+    text = _text(client.get("/campaigns/demo").text)
+    assert "Cost (estimated):" in text and "so far" not in text
+    assert ESTIMATE_NOTE in text
+
+
+@pytest.mark.parametrize("status", [S.RUNNING, "missing", None])
+def test_cost_line_is_so_far_unless_the_workflow_is_known_closed(settings, catalog, status):
+    _finished_one_job(catalog)
+    if status is None:  # Temporal unreachable: the state is unknown
+        client = TestClient(create_app(settings, temporal_client=UnreachableTemporal()))
+    else:
+        client, _ = _client_with(settings, status)
+    assert "Cost so far:" in _text(client.get("/campaigns/demo").text)
+
+
+def test_cost_line_is_so_far_while_a_step_still_runs(settings, catalog):
+    _finished_one_job(catalog)
+    _attempt(catalog, 1, "convert", 2, ok=None)  # an open attempt row
+    client, _ = _client_with(settings, S.COMPLETED)
+    assert "Cost so far:" in _text(client.get("/campaigns/demo").text)
 
 
 # Form.
