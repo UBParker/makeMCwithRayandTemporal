@@ -216,12 +216,13 @@ def test_demo_kill_docker_failure_exits_nonzero(tmp_path, monkeypatch):
 
 
 # Runs `mcc up` with stand-in children: each listens on the ports its real counterpart
-# would open, writes its pid into a folder, and then waits.
+# would open, writes a file named <role>-<pid> into a folder, and then waits.
 STAND_IN = """
 import os, socket, sys, time
-for port in sys.argv[2:]:
-    s = socket.socket(); s.bind(("127.0.0.1", int(port))); s.listen(); globals()[port] = s
-open(os.path.join(sys.argv[1], str(os.getpid())), "w").close()
+for port in sys.argv[3:]:
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", int(port))); s.listen(); globals()[port] = s
+open(os.path.join(sys.argv[1], f"{sys.argv[2]}-{os.getpid()}"), "w").close()
 time.sleep(600)
 """
 
@@ -236,15 +237,16 @@ real_popen = subprocess.Popen
 
 def popen(args, **kwargs):
     ports = [args[i + 1] for i, a in enumerate(args) if a in ("--port", "--ui-port")]
-    return real_popen([sys.executable, stand_in, pids, *ports], **kwargs)
+    role = next(r for r in ("worker", "web", "server") if r in args)
+    return real_popen([sys.executable, stand_in, pids, role, *ports], **kwargs)
 
 cli.subprocess.Popen = popen
 cli.up(config, int(web_port))
 """
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
-def test_up_stops_its_children_on_sigterm_and_sighup(tmp_path, sig):
+def start_up(tmp_path):
+    """Start `mcc up` with stand-in children; return it once it says it is up."""
     pids = tmp_path / "pids"
     pids.mkdir()
     (tmp_path / "stand_in.py").write_text(STAND_IN)
@@ -268,17 +270,130 @@ def test_up_stops_its_children_on_sigterm_and_sighup(tmp_path, sig):
             break
     else:
         pytest.fail("mcc up did not start:\n" + "".join(lines))
-    children = [int(p.name) for p in pids.iterdir()]
-    assert len(children) == 3  # temporal, worker, web
+    return up, pids
+
+
+def children(pids: Path, role: str | None = None) -> list[int]:
+    """Pids of the stand-ins started so far, of one role or all."""
+    found = [p.name.split("-") for p in pids.iterdir()]
+    return [int(pid) for r, pid in found if role in (None, r)]
+
+
+def wait_for_new(pids: Path, role: str, old: list[int]) -> int:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        new = [pid for pid in children(pids, role) if pid not in old]
+        if new:
+            return new[0]
+        time.sleep(0.05)
+    pytest.fail(f"no new {role} was started")
+
+
+def assert_all_gone(pids: list[int]) -> None:
+    deadline = time.monotonic() + 5
+    alive = pids
+    while alive and time.monotonic() < deadline:
+        alive = [pid for pid in pids if _alive(pid)]
+        time.sleep(0.05)
+    assert alive == []
+
+
+def read_until_exit(up: subprocess.Popen) -> str:
+    out = up.stdout.read()
+    up.wait(timeout=15)
+    up.stdout.close()
+    return out
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_up_stops_its_children_on_sigterm_and_sighup(tmp_path, sig):
+    up, pids = start_up(tmp_path)
+    started = children(pids)
+    assert len(started) == 3  # temporal, worker, web
     up.send_signal(sig)
     assert up.wait(timeout=15) == 0
     up.stdout.close()
-    deadline = time.monotonic() + 5
-    alive = children
-    while alive and time.monotonic() < deadline:
-        alive = [pid for pid in children if _alive(pid)]
-        time.sleep(0.05)
-    assert alive == []
+    assert_all_gone(started)
+
+
+@pytest.mark.parametrize("role", ["worker", "web"])
+def test_up_restarts_a_worker_or_web_app_that_dies(tmp_path, role):
+    up, pids = start_up(tmp_path)
+    dead = wait_for_new(pids, role, [])
+    os.kill(dead, signal.SIGKILL)
+    replacement = wait_for_new(pids, role, [dead])
+    time.sleep(1.5)  # a poll or two of the main loop
+    assert up.poll() is None, "mcc up stopped"
+    assert _alive(replacement)
+    up.send_signal(signal.SIGTERM)
+    out = read_until_exit(up)
+    assert up.returncode == 0
+    assert f"{role} exited with code -9; restarting it" in out
+    assert_all_gone(children(pids))
+
+
+def test_up_gives_up_after_three_deaths_within_a_minute(tmp_path):
+    up, pids = start_up(tmp_path)
+    killed: list[int] = []
+    for _ in range(3):
+        worker = wait_for_new(pids, "worker", killed)
+        os.kill(worker, signal.SIGKILL)
+        killed.append(worker)
+    out = read_until_exit(up)
+    assert up.returncode == 1
+    assert out.count("worker exited with code -9; restarting it") == 2
+    assert "worker exited 3 times within 60 s (last code -9); stopping everything" in out
+    assert_all_gone(children(pids))
+
+
+def test_up_stops_everything_when_temporal_dies(tmp_path):
+    up, pids = start_up(tmp_path)
+    server = wait_for_new(pids, "server", [])
+    os.kill(server, signal.SIGKILL)
+    out = read_until_exit(up)
+    assert up.returncode == 1
+    assert "temporal exited with code -9; stopping the rest" in out
+    assert "restarting" not in out
+    assert_all_gone(children(pids))
+
+
+def test_temporal_database_sits_next_to_the_catalog(tmp_path):
+    settings = Settings(
+        storage_root=str(tmp_path / "campaigns"),
+        catalog_url=f"sqlite:///{tmp_path}/private/catalog.db",
+    )
+    command = cli.temporal_command("temporal", settings, 7999)
+    assert command[:3] == ["temporal", "server", "start-dev"]
+    assert command[command.index("--port") + 1] == "7999"
+    assert command[command.index("--ui-port") + 1] == str(cli.TEMPORAL_UI_PORT)
+    assert command[command.index("--db-filename") + 1] == str(tmp_path / "private" / "temporal.db")
+
+
+def test_temporal_database_with_a_server_catalog_sits_next_to_local_storage(tmp_path):
+    settings = Settings(
+        storage_root=str(tmp_path / "runs" / "campaigns"),
+        catalog_url="postgresql+psycopg://u@h/db",
+    )
+    command = cli.temporal_command("temporal", settings, 7233)
+    assert command[command.index("--db-filename") + 1] == str(tmp_path / "runs" / "temporal.db")
+
+
+def test_default_config_keeps_temporal_in_the_data_folder(tmp_path, monkeypatch):
+    monkeypatch.delenv("MCC_CONFIG", raising=False)
+    command = cli.temporal_command("temporal", cli.load(None), 7233)
+    assert command[command.index("--db-filename") + 1] == str(ROOT / "data" / "temporal.db")
+
+
+def test_ray_line_says_how_to_get_the_dashboard_token():
+    line = cli.ray_dashboard_line({})
+    assert "http://localhost:8265" in line
+    assert "uv run ray get-auth-token" in line
+
+
+def test_ray_line_without_token_when_auth_is_off():
+    line = cli.ray_dashboard_line({"RAY_AUTH_MODE": "disabled"})
+    assert "http://localhost:8265" in line
+    assert "token" not in line
 
 
 def _alive(pid: int) -> bool:

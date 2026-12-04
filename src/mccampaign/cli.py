@@ -31,10 +31,14 @@ from mccampaign.web.app import REPO_ROOT
 
 WEB_HOST, WEB_PORT = "127.0.0.1", 8000
 TEMPORAL_UI_PORT = 8233
-TEMPORAL_DB = REPO_ROOT / "data" / "temporal.db"
+TEMPORAL_DB_NAME = "temporal.db"
+RAY_DASHBOARD = "http://localhost:8265"
 SQLITE_PREFIX = "sqlite:///"
 STARTUP_TIMEOUT_S = 60
 STOP_TIMEOUT_S = 15
+# `mcc up` restarts a worker or web app that dies, unless it died this often this recently.
+RESTART_LIMIT = 3
+RESTART_WINDOW_S = 60
 
 
 # Settings and paths.
@@ -86,6 +90,34 @@ def run_web(settings: Settings, port: int) -> None:
 
 
 # mcc up.
+
+
+def temporal_db(settings: Settings) -> Path:
+    """Where the Temporal dev server keeps its state: next to a SQLite catalog, else next
+    to a local storage root, else in the repository's data folder."""
+    if settings.catalog_url.startswith(SQLITE_PREFIX):
+        return Path(settings.catalog_url[len(SQLITE_PREFIX):]).parent / TEMPORAL_DB_NAME
+    if "://" not in settings.storage_root:
+        return Path(settings.storage_root).parent / TEMPORAL_DB_NAME
+    return REPO_ROOT / "data" / TEMPORAL_DB_NAME
+
+
+def temporal_command(temporal: str, settings: Settings, port: int) -> list[str]:
+    return [
+        temporal, "server", "start-dev", "--port", str(port),
+        "--ui-port", str(TEMPORAL_UI_PORT), "--db-filename", str(temporal_db(settings)),
+        "--log-level", "error",
+    ]
+
+
+def ray_dashboard_line(env) -> str:
+    """The banner line for the Ray dashboard. Ray 2.59 and later start a local Ray with
+    token authentication unless RAY_AUTH_MODE says otherwise, so the dashboard asks for
+    the token that Ray keeps in ~/.ray/auth_token."""
+    line = f"  Ray:         {RAY_DASHBOARD} (once the worker has started Ray)"
+    if env.get("RAY_AUTH_MODE", "").lower() != "disabled":
+        line += "\n               it asks for a token: run `uv run ray get-auth-token`"
+    return line
 
 
 def port_in_use(port: int) -> bool:
@@ -155,6 +187,36 @@ def _stop(procs: list[tuple[str, subprocess.Popen]]) -> None:
             proc.wait()
 
 
+def _supervise(procs: list[tuple[str, subprocess.Popen]], restart: dict) -> None:
+    """Watch the children until one cannot be kept running, then exit with a message.
+
+    A child named in `restart` (name to a function that starts it again) is restarted
+    when it exits, unless it has exited RESTART_LIMIT times within RESTART_WINDOW_S.
+    Any other child exiting stops everything.
+    """
+    deaths: dict[str, list[float]] = {}
+    while True:
+        for i, (name, proc) in enumerate(procs):
+            code = proc.poll()
+            if code is None:
+                continue
+            if name not in restart:
+                sys.exit(f"{name} exited with code {code}; stopping the rest")
+            now = time.monotonic()
+            recent = [t for t in deaths.get(name, []) if now - t < RESTART_WINDOW_S] + [now]
+            deaths[name] = recent
+            if len(recent) >= RESTART_LIMIT:
+                sys.exit(
+                    f"{name} exited {RESTART_LIMIT} times within {RESTART_WINDOW_S} s "
+                    f"(last code {code}); stopping everything"
+                )
+            # Helpers it started (Ray's, for the worker) may outlive it; clear them first.
+            _kill_group(proc, signal.SIGKILL)
+            print(f"{name} exited with code {code}; restarting it", flush=True)
+            procs[i] = (name, restart[name]())
+        time.sleep(1)
+
+
 def up(config: str | None, web_port: int) -> None:
     temporal = shutil.which("temporal")
     if temporal is None:
@@ -167,16 +229,22 @@ def up(config: str | None, web_port: int) -> None:
         (TEMPORAL_UI_PORT, "the Temporal UI"),
         (web_port, None),
     ])
-    TEMPORAL_DB.parent.mkdir(parents=True, exist_ok=True)
+    temporal_db(settings).parent.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "MCC_CONFIG": os.path.abspath(config_path(config))}
     me = [sys.executable, "-m", "mccampaign.cli"]
     procs: list[tuple[str, subprocess.Popen]] = []
 
-    def start(name: str, args: list[str], **kwargs) -> subprocess.Popen:
+    def launch(args: list[str], **kwargs) -> subprocess.Popen:
         # A session of its own: a terminal Ctrl-C reaches only mcc, which stops the children.
-        proc = subprocess.Popen(args, cwd=REPO_ROOT, start_new_session=True, **kwargs)
+        return subprocess.Popen(args, cwd=REPO_ROOT, start_new_session=True, **kwargs)
+
+    def start(name: str, args: list[str], **kwargs) -> subprocess.Popen:
+        proc = launch(args, **kwargs)
         procs.append((name, proc))
         return proc
+
+    worker_args = [*me, "worker"]
+    web_args = [*me, "web", "--port", str(web_port)]
 
     # The children have sessions of their own, so a closed terminal (SIGHUP) or a plain
     # `kill` (SIGTERM) reaches only mcc; both stop everything, as Ctrl-C does.
@@ -185,15 +253,11 @@ def up(config: str | None, web_port: int) -> None:
 
     previous = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        temporal_proc = start("temporal", [
-            temporal, "server", "start-dev", "--port", str(port),
-            "--ui-port", str(TEMPORAL_UI_PORT), "--db-filename", str(TEMPORAL_DB),
-            "--log-level", "error",
-        ])
+        temporal_proc = start("temporal", temporal_command(temporal, settings, port))
         _wait_for_port(port, temporal_proc, "temporal")
         _wait_for_port(TEMPORAL_UI_PORT, temporal_proc, "the Temporal UI")
-        start("worker", [*me, "worker"], env=env)
-        web = start("web", [*me, "web", "--port", str(web_port)], env=env)
+        start("worker", worker_args, env=env)
+        web = start("web", web_args, env=env)
         _wait_for_port(web_port, web, "web app")
         for name, proc in procs:
             if proc.poll() is not None:
@@ -202,15 +266,14 @@ def up(config: str | None, web_port: int) -> None:
             f"\nmcc is up (runner: {settings.runner}).\n"
             f"  Campaigns:   http://localhost:{web_port}\n"
             f"  Temporal UI: http://localhost:{TEMPORAL_UI_PORT}\n"
-            "  Ray:         http://localhost:8265 (once the worker has started Ray)\n"
+            f"{ray_dashboard_line(env)}\n"
             "Press Ctrl-C to stop everything.\n",
             flush=True,
         )
-        while True:
-            for name, proc in procs:
-                if proc.poll() is not None:
-                    sys.exit(f"{name} exited with code {proc.returncode}; stopping the rest")
-            time.sleep(1)
+        _supervise(procs, {
+            "worker": lambda: launch(worker_args, env=env),
+            "web": lambda: launch(web_args, env=env),
+        })
     except KeyboardInterrupt:
         print("\nStopping...", flush=True)
     finally:
