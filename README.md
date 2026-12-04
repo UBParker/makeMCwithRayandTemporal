@@ -2,7 +2,9 @@
 
 This repository runs CMS open data Monte Carlo production as a campaign: many jobs, each a chain of steps (generate, trigger, reconstruct, convert) run in the CMS open data container. [Temporal](https://docs.temporal.io/) tracks every job and step, retries failures, waits for a person when retries run out, and picks up where it left off after a restart, while [Ray](https://docs.ray.io/) decides how many step containers run at once. A small web page shows the campaign as a grid of jobs by steps, and every output file is recorded with the seed, image digest, upstream commits and input checksums that produced it.
 
-<!-- screenshot: job grid -->
+![Job grid](docs/screenshot-grid.png)
+
+*The page with seeded demo data, to show every cell state at once. The timings and cost in this picture are made up; measured numbers are in [Measured results](#measured-results).*
 
 ## How it works
 
@@ -24,7 +26,7 @@ Temporal owns everything that involves time and people:
 
 - Retries. Each step gets 3 attempts with a [retry policy](https://docs.temporal.io/encyclopedia/retry-policies) that waits 5 s before the second attempt and 10 s before the third. An error that retrying cannot fix (Docker not running, or files from the setup script missing) is not retried.
 - Waiting for a human. When the attempts run out, the job flags the cell `needs_you` and waits, for as long as it takes, for a person to press Retry (a fresh series of attempts) or Cancel.
-- Resuming. Workflow state lives in Temporal, so a stopped worker or web app can be started again and the campaign carries on. Steps heartbeat to Temporal at least every 10 s, with a 60 s [heartbeat timeout](https://docs.temporal.io/encyclopedia/detecting-activity-failures), so a step whose worker died is attempted again. A step that was running is killed and rerun, not reattached. Before every attempt, leftover containers from earlier attempts of the same step are removed.
+- Resuming. Workflow state lives in Temporal, so a stopped worker or web app can be started again and the campaign carries on (`mcc up` does this by itself, see below). Steps heartbeat to Temporal at least every 10 s, with a 60 s [heartbeat timeout](https://docs.temporal.io/encyclopedia/detecting-activity-failures), so a step whose worker died is attempted again. A step that was running is killed and rerun, not reattached. Before every attempt, leftover containers from earlier attempts of the same step are removed.
 - Pause and resume. Pause means no new step starts; steps already running finish.
 
 Ray owns placement. The worker lets Temporal hand out up to 200 steps at once; each becomes a Ray task that waits until a CPU and enough `docker_mb` are free. Ray's own task retries are off (`max_retries=0`, see [Ray task fault tolerance](https://docs.ray.io/en/latest/ray-core/fault_tolerance/tasks.html)), so Temporal is the only layer that retries. A step's time limit is enforced by the runner, so time spent queued in Ray does not count against it.
@@ -52,13 +54,17 @@ uv run mcc up
 
 `mcc up` starts three processes and stops them all on Ctrl-C:
 
-- a Temporal dev server ([`temporal server start-dev`](https://docs.temporal.io/cli/server)) on port 7233, with its UI on http://localhost:8233 and its state in `data/temporal.db`;
+- a Temporal dev server ([`temporal server start-dev`](https://docs.temporal.io/cli/server)) on port 7233, with its UI on http://localhost:8233 and its state in `temporal.db` next to the catalog (`data/temporal.db` with the default settings);
 - the worker, which starts a local Ray with its dashboard on http://localhost:8265;
 - the web app on http://localhost:8000.
 
+If the worker or the web app exits on its own, `mcc up` prints a line such as `worker exited with code -9; restarting it` and starts that one process again; Temporal reruns the steps the dead worker had running once their heartbeats time out. If the same process exits 3 times within 60 s, `mcc up` gives up, says so, and stops everything. If the Temporal server exits, `mcc up` stops everything at once.
+
+The Ray dashboard first shows an "Authentication Token Required" dialog. Since Ray 2.59, a local Ray started by `ray.init()` turns on token authentication and keeps the token in `~/.ray/auth_token` ([Ray token authentication](https://docs.ray.io/en/releases-2.60.1/ray-security/token-auth.html)). Run `uv run ray get-auth-token` and paste the token into the dialog; the browser keeps it as a cookie for up to 30 days. `mcc up` prints the same hint. Setting `RAY_AUTH_MODE=disabled` before `mcc up` turns the check off, which leaves the Ray cluster open to anyone who can reach its ports.
+
 Before starting anything, `mcc up` checks three ports: the Temporal server port (from `temporal_address` in the settings, 7233 by default), the Temporal UI port 8233 and the web port. If one is taken it exits with a message such as `port 8000 is already in use; pass --port or stop the process using it`, naming the Temporal port when it is one of those. Only the web port can be changed with `--port`; port 8000 is often already taken by another local web server or a container, so `uv run mcc up --port 8011` is the usual fix. The Ray dashboard port 8265 is not checked.
 
-Open the web app, give the campaign a name (lowercase letters, digits and dashes, at most 40 characters), choose the `fake` recipe, and start it. The fake runner sleeps 0.2 s per step; to watch the grid fill in, start with `MCC_FAKE_SLEEP=5 uv run mcc up`.
+Open the web app, give the campaign a name (lowercase letters, digits and dashes, at most 40 characters), choose the `fake` recipe, and start it. The fake runner sleeps 0.2 s per step; to watch the grid fill in, start with `MCC_FAKE_SLEEP=30 uv run mcc up` (each step then takes 30 s).
 
 Settings come from `--config`, else `$MCC_CONFIG`, else `config/laptop.yaml`. Relative paths in the settings are taken from the repository root. Data goes to the git-ignored `data/` folder. `uv run mcc --help` lists the other commands: `worker` and `web` start one piece each, and `demo-kill` is described next.
 
@@ -66,14 +72,16 @@ To run the tests: `uv run pytest -q`. They use the fake runner and never need Do
 
 ## The failure demo
 
-Start with a slow fake runner, create a campaign called `demo` with 6 jobs in the browser, and kill one running step:
+Start with a slow fake runner, so each step runs for 30 s, create a campaign called `demo` with 6 jobs in the browser, and kill one running step from a second terminal:
 
 ```sh
-MCC_FAKE_SLEEP=5 uv run mcc up
+MCC_FAKE_SLEEP=30 uv run mcc up
 uv run mcc demo-kill --campaign demo
 ```
 
 `demo-kill` prints which job and step it killed. That cell turns purple (`↻ retry 2 of 3`), then green once Temporal's second attempt succeeds, and the "automatic retries" tile counts it. With the fake runner the kill is a `KILL` file the runner polls for; with the Docker runner it is `docker kill` on the step's container.
+
+To cancel a job instead, click one of its running cells and press Cancel: the running step stops within a few seconds, writes no output, and the job's remaining cells show cancelled.
 
 To see a step give up and wait for you, make the fake runner fail on purpose. Before starting a campaign named `demo2`, write a `FAIL` file into its folder; each line is `JOB STEP ATTEMPTS`:
 
@@ -86,7 +94,7 @@ Job 2's reconstruct step fails all 3 attempts and its cell turns red (`✕ faile
 
 <!-- recording: failure demo -->
 
-The first case was run by hand with a 3-job campaign while writing this README. The `FAIL` file case was not run by hand; the same sequence (fail 3 times, clear the file, retry signal, job finishes) is the test `test_needs_you_then_manual_retry` in `tests/test_workflows.py`.
+The kill and the cancel were run by hand with the commands above (6 jobs, 30 s steps) while writing this README. The `FAIL` file case was not run by hand; the same sequence (fail 3 times, clear the file, retry signal, job finishes) is the test `test_needs_you_then_manual_retry` in `tests/test_workflows.py`.
 
 ## Lineage and checks
 
@@ -198,6 +206,7 @@ Work that remains before it could run: the storage layer accepts `gs://` paths, 
 - The Google Cloud files have not been run.
 - `demo-kill` against a real Docker container is covered by a unit test only.
 - Job timings on a laptop stop counting while it sleeps.
+- Stopping `mcc up` while a step is running uses one of that step's three automatic attempts: the interrupted attempt is recorded as failed ("worker shut down"), and the rerun counts as an automatic retry. A step interrupted three times turns red and waits for you without ever having failed on its own.
 
 ## Licenses and credits
 
