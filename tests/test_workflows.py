@@ -331,3 +331,27 @@ async def test_pause_holds_next_step(env, monkeypatch):
         await campaign.signal(CampaignWorkflow.resume)
         result = await campaign.result()
     assert result == {"good": 1, "needs_you": 0, "cancelled": 0}
+
+
+async def test_campaign_and_job_ids_never_collide():
+    names = ["campaign", "job-1", "a-job-1", "campaign-job-1", "job", "a"]
+    campaign_ids = {campaign_workflow_id(n) for n in names}
+    job_ids = {job_workflow_id(n, j) for n in names for j in range(1, 30)}
+    assert len(campaign_ids) == len(names)
+    assert len(job_ids) == len(names) * 29
+    assert not campaign_ids & job_ids
+
+
+async def test_campaigns_named_like_each_others_jobs_both_finish(env):
+    # Campaign "campaign" has a job 1; a campaign is named "job-1". Their IDs must differ.
+    async with env.worker():
+        first = await env.start(jobs=1, name="job-1")
+        second = await env.start(jobs=2, name="campaign")
+        results = await asyncio.wait_for(asyncio.gather(first.result(), second.result()), 60)
+    assert results == [
+        {"good": 1, "needs_you": 0, "cancelled": 0},
+        {"good": 2, "needs_you": 0, "cancelled": 0},
+    ]
+    assert len(env.catalog.artifacts("job-1")) == 3
+    assert len(env.catalog.artifacts("campaign")) == 6
+

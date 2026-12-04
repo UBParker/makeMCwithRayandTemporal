@@ -24,12 +24,15 @@ BOOKKEEPING_TIMEOUT = timedelta(minutes=1)
 CHECKS_TIMEOUT = timedelta(hours=1)
 
 
+# Campaign names never contain "/", so these two kinds of ID can never be equal.
+
+
 def job_workflow_id(campaign: str, job: int) -> str:
-    return f"{campaign}-job-{job}"
+    return f"job/{campaign}/{job}"
 
 
 def campaign_workflow_id(campaign: str) -> str:
-    return f"campaign-{campaign}"
+    return f"campaign/{campaign}"
 
 
 @dataclass
