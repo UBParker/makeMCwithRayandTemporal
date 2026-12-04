@@ -57,11 +57,11 @@ available_node_types:
 head_node_type: ray_head
 
 file_mounts:
-  /home/ubuntu/opendata-mc-campaign: .
+  /home/ubuntu/makeMCwithRayandTemporal: .
 
 setup_commands:
-  - pip install "ray[default]" -e "/home/ubuntu/opendata-mc-campaign[cloud]"
-  - cd /home/ubuntu/opendata-mc-campaign && bash scripts/setup_cms.sh --no-pileup
+  - pip install "ray[default]" -e "/home/ubuntu/makeMCwithRayandTemporal[cloud]"
+  - cd /home/ubuntu/makeMCwithRayandTemporal && bash scripts/setup_cms.sh --no-pileup
 
 # Declared again on the command line, so the resources do not depend on the launcher
 # passing the node type's "resources" through.
