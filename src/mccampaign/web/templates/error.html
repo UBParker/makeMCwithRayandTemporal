@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}{{ "Not found" if status == 404 else "Error " ~ status }}{% endblock %}
+{% block heading %}{{ "Not found" if status == 404 else "Error " ~ status }}{% endblock %}
+{% block actions %}<a class="btn" href="/">Campaigns</a>{% endblock %}
+{% block content %}
+<p class="message error" role="alert">{{ message }}</p>
+<p><a href="/">Back to the campaign list</a></p>
+{% endblock %}

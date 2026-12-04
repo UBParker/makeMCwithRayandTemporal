@@ -1,11 +1,28 @@
+{% if oob %}<div id="campaign-actions" class="campaign-actions" hx-swap-oob="true">{% include "_actions.html" %}</div>{% endif %}
+{% if state == "failed" %}
+<p class="message error" role="alert">This campaign stopped with an error. See the <a href="{{ campaign_url(name) }}">Temporal page</a>.</p>
+{% elif state == "completed" %}
+<p class="message done" role="status">This campaign has finished.</p>
+{% elif state == "cancelled" %}
+<p class="message done" role="status">This campaign was cancelled.</p>
+{% elif state == "missing" %}
+<p class="message" role="status">Temporal has no workflow for this campaign, so it cannot be paused or changed. The grid shows what the catalog recorded.</p>
+{% endif %}
+
 <div class="tiles">
   <div class="tile g"><b>{{ view.tiles.finished }}</b> <span>jobs finished</span></div>
   <div class="tile"><b>{{ view.tiles.validated }}</b> <span>events validated</span></div>
-  <div class="tile p"><b>{{ view.tiles.retries }}</b> <span>automatic retries</span></div>
+  <div class="tile p"><b>{{ view.tiles.retries }}</b> <span>{{ view.tiles.retries_label }}</span></div>
   <div class="tile r"><b>{{ view.tiles.needs_you }}</b> <span>needs you</span></div>
 </div>
 
-<table class="grid">
+<div class="grid-wrap">
+<table class="grid" style="--steps: {{ view.steps|length }}">
+  <colgroup>
+    <col class="col-job">
+    {% for step in view.steps %}<col>{% endfor %}
+    <col class="col-checks">
+  </colgroup>
   <thead>
     <tr class="hd">
       <th scope="col">Job</th>
@@ -27,6 +44,19 @@
   {% endfor %}
   </tbody>
 </table>
+</div>
+
+<div class="legend">
+  <span><span class="dot cell-good"></span>✓ good</span>
+  <span><span class="dot cell-running"></span>▶ running</span>
+  <span><span class="dot cell-retrying"></span>↻ retrying by itself</span>
+  <span><span class="dot cell-needs_you"></span>✕ gave up, needs you</span>
+  <span><span class="dot cell-cancelled"></span>– cancelled</span>
+  <span><span class="dot cell-waiting"></span>waiting</span>
+</div>
+
+
+<div class="cost"><b>{{ view.cost.label }}</b> {{ view.cost.text }}{% for part in view.cost.parts %} &nbsp;·&nbsp; {{ part }}{% endfor %}</div>
 
 {% if view.campaign_checks %}
 <div class="campaign-checks">
@@ -36,5 +66,3 @@
   {% endfor %}
 </div>
 {% endif %}
-
-<div class="cost"><b>{{ view.cost.label }}</b> {{ view.cost.text }}{% for part in view.cost.parts %} &nbsp;·&nbsp; {{ part }}{% endfor %}</div>

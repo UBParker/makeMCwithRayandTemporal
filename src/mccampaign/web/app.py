@@ -1,22 +1,27 @@
 """FastAPI routes: campaign list, job grid, cell detail, and the buttons that signal Temporal.
 
-Pages are read from the catalog alone; only the action routes talk to Temporal.
+Grid contents come from the catalog. Pages also ask Temporal, briefly cached, whether the
+campaign workflow is still running; if Temporal cannot be reached they show the grid alone.
 """
 
 import asyncio
+import logging
 import os
 import re
 import secrets
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2 import ChoiceLoader, DictLoader, Environment, FileSystemLoader
-from temporalio.client import Client
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -34,6 +39,7 @@ from mccampaign.workflows import (
 )
 
 HERE = Path(__file__).parent
+log = logging.getLogger(__name__)
 
 
 def _repo_root() -> Path:
@@ -51,8 +57,15 @@ RAY_UI = "http://localhost:8265"
 GRID_POLL = "every 3s"
 STARTING_REFRESH_S = 2
 STARTING_TIMEOUT_S = 60
+# How long a campaign workflow's status from Temporal is reused, so polling does not ask
+# Temporal every few seconds per open page; and how long one status request may take.
+STATUS_TTL_S = 5
+STATUS_TIMEOUT_S = 2
 
 NAME_PATTERN = re.compile(r"[a-z0-9-]{1,40}")
+NAME_MAX = 40
+# ASCII digits only: str.isdigit() also accepts "²", which int() refuses.
+NUMBER = re.compile(r"[0-9]{1,7}")
 MAX_JOBS = 500
 MAX_EVENTS = 100_000
 
@@ -222,6 +235,7 @@ def campaign_view(catalog: Catalog, settings: Settings, name: str) -> dict | Non
         if a.name == final and _checks_mark(job_checks.get(a.job, [])) == "pass"
     )
     summary = cost_summary(attempts, artifacts, recipe) if recipe else None
+    retries = sum(a.attempt > 1 for a in attempts)
     return {
         "campaign": campaign,
         "steps": steps,
@@ -229,7 +243,8 @@ def campaign_view(catalog: Catalog, settings: Settings, name: str) -> dict | Non
         "tiles": {
             "finished": f"{finished} / {campaign.jobs}",
             "validated": validated,
-            "retries": sum(a.attempt > 1 for a in attempts),
+                "retries": retries,
+            "retries_label": "automatic retry" if retries == 1 else "automatic retries",
             "needs_you": needs_you,
         },
         "campaign_checks": [
@@ -267,7 +282,28 @@ def cell_view(
     }
 
 
+def _number(text: str, low: int, high: int) -> bool:
+    return bool(NUMBER.fullmatch(text)) and low <= int(text) <= high
+
+
+def temporal_workflow_url(workflow_id: str) -> str:
+    """Temporal UI page of a workflow; the ID may contain "/", so it is encoded."""
+    return f"{TEMPORAL_UI}/namespaces/default/workflows/{quote(workflow_id, safe='')}"
+
+
 # Temporal.
+
+# Campaign workflow status as the page shows it. None: unknown (Temporal unreachable).
+_STATES = {
+    WorkflowExecutionStatus.RUNNING: "running",
+    WorkflowExecutionStatus.CONTINUED_AS_NEW: "running",
+    WorkflowExecutionStatus.COMPLETED: "completed",
+    WorkflowExecutionStatus.CANCELED: "cancelled",
+    WorkflowExecutionStatus.FAILED: "failed",
+    WorkflowExecutionStatus.TERMINATED: "failed",
+    WorkflowExecutionStatus.TIMED_OUT: "failed",
+}
+FINISHED_STATES = {"completed", "cancelled", "failed", "missing"}
 
 
 class TemporalUnavailable(Exception):
@@ -282,20 +318,20 @@ class _Temporal:
         self._client = client
         self._lock = asyncio.Lock()
 
-    async def client(self):
+    async def client(self, timeout: float | None = None):
         async with self._lock:
             if self._client is None:
                 try:
-                    self._client = await Client.connect(self.address)
+                    self._client = await asyncio.wait_for(Client.connect(self.address), timeout)
                 except Exception as e:
                     raise TemporalUnavailable from e
         return self._client
 
-    async def call(self, action):
+    async def call(self, action, timeout: float | None = None):
         """Run action(client); TemporalUnavailable if the server cannot be reached."""
-        client = await self.client()
+        client = await self.client(timeout)
         try:
-            return await action(client)
+            return await asyncio.wait_for(action(client), timeout)
         except RPCError as e:
             if e.status == RPCStatusCode.UNAVAILABLE:
                 raise TemporalUnavailable from e
@@ -312,7 +348,8 @@ def _templates() -> Jinja2Templates:
         DictLoader({"_content_only.html": "{% block content %}{% endblock %}"}),
     ])
     env = Environment(loader=loader, autoescape=True)
-    env.globals.update(TEMPORAL_UI=TEMPORAL_UI, RAY_UI=RAY_UI, GRID_POLL=GRID_POLL)
+    env.globals.update(TEMPORAL_UI=TEMPORAL_UI, RAY_UI=RAY_UI, GRID_POLL=GRID_POLL,
+                       campaign_url=lambda name: temporal_workflow_url(campaign_workflow_id(name)))
     return Jinja2Templates(env=env)
 
 
@@ -325,10 +362,45 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
     # Campaigns this process started whose workflow has not written the catalog row yet,
     # with the clock time of the start request.
     starting: dict[str, float] = {}
+    # Campaign workflow status from Temporal, with the clock time it was asked.
+    states: dict[str, tuple[float, str | None]] = {}
+    # Whether the last pause or resume this process sent to a campaign was a pause. The
+    # workflows offer no query for it, so a pause sent by another process, or before this
+    # process started, is not shown.
+    paused: dict[str, bool] = {}
     unreachable = f"Cannot reach Temporal at {settings.temporal_address}"
 
     def render(request, template, context, status_code=200):
         return templates.TemplateResponse(request, template, context, status_code=status_code)
+
+    async def workflow_state(name: str) -> str | None:
+        """running, completed, cancelled, failed or missing; None if Temporal is unreachable."""
+        cached = states.get(name)
+        if cached is not None and _clock() - cached[0] < STATUS_TTL_S:
+            return cached[1]
+
+        async def describe(client):
+            return await client.get_workflow_handle(campaign_workflow_id(name)).describe()
+
+        try:
+            state = _STATES.get((await temporal.call(describe, STATUS_TIMEOUT_S)).status)
+        except RPCError as e:
+            state = "missing" if e.status == RPCStatusCode.NOT_FOUND else None
+        except Exception as e:  # unreachable or slow: show the grid without a state
+            log.debug("no status for campaign %s: %r", name, e)
+            state = None
+        states[name] = (_clock(), state)
+        return state
+
+    async def campaign_context(name: str) -> dict:
+        """What the header buttons and the state banner need."""
+        state = await workflow_state(name)
+        finished = state in FINISHED_STATES
+        return {
+            "state": state,
+            "finished": finished,
+            "paused": not finished and paused.get(name, False),
+        }
 
     def home(request, *, form=None, error=None, status_code=200):
         context = {
@@ -339,29 +411,30 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         }
         return render(request, "campaigns.html", context, status_code)
 
-    def campaign_page(request, name, *, error=None, notice=None, status_code=200):
+    async def campaign_page(request, name, *, error=None, notice=None, status_code=200):
         view = campaign_view(catalog, settings, name)
         if view is None:
             if name not in starting:
-                raise HTTPException(404, f"no campaign named {name}")
+                raise HTTPException(404, f"No campaign named {name}.")
             stalled = _clock() - starting[name] > STARTING_TIMEOUT_S
             return render(request, "campaign.html", {
                 "name": name, "starting": True, "stalled": stalled,
+                "state": await workflow_state(name),
                 "refresh_s": STARTING_REFRESH_S, "timeout_s": STARTING_TIMEOUT_S,
             })
         starting.pop(name, None)
         context = {"name": name, "starting": False, "view": view, "error": error,
-                   "notice": NOTICES.get(notice)}
+                   "notice": NOTICES.get(notice), **await campaign_context(name)}
         return render(request, "campaign.html", context, status_code)
 
     def check_name(name: str) -> None:
         """404 for a name no campaign could have, before the catalog or Temporal is asked."""
         if not NAME_PATTERN.fullmatch(name):
-            raise HTTPException(404, "not a campaign name")
+            raise HTTPException(404, "No such page.")
 
     def require_campaign(name: str) -> None:
         if catalog.get_campaign(name) is None:
-            raise HTTPException(404, f"no campaign named {name}")
+            raise HTTPException(404, f"No campaign named {name}.")
 
     async def signal(request, name: str, workflow_id: str, signal_name: str, *args, notice: str):
         async def send(client):
@@ -370,11 +443,26 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         try:
             await temporal.call(send)
         except TemporalUnavailable:
-            return campaign_page(request, name, error=unreachable, status_code=503)
+            return await campaign_page(request, name, error=unreachable, status_code=503)
         except RPCError as e:
-            return campaign_page(request, name, error=f"Temporal refused: {e.message}",
-                                 status_code=409)
+            states.pop(name, None)  # the workflow may have just finished: ask again
+            return await campaign_page(request, name, error=f"Temporal refused: {e.message}",
+                                       status_code=409)
+        if signal_name in ("pause", "resume"):
+            paused[name] = signal_name == "pause"
         return RedirectResponse(f"/campaigns/{name}?notice={notice}", status_code=303)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException):
+        message = exc.detail if exc.status_code != 404 or exc.detail != "Not Found" else None
+        return render(request, "error.html", {
+            "status": exc.status_code, "message": message or "No such page.",
+        }, exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def bad_address(request: Request, exc: RequestValidationError):
+        # Only path parameters are typed (a job number), so a bad value is an unknown page.
+        return render(request, "error.html", {"status": 404, "message": "No such page."}, 404)
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request):
@@ -391,13 +479,15 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         form = {"name": name, "recipe": recipe, "jobs": jobs, "events_per_job": events_per_job}
         recipes = recipe_files()
         problems = []
-        if not NAME_PATTERN.fullmatch(name):
+        if len(name) > NAME_MAX:
+            problems.append(f"Name: at most {NAME_MAX} characters (this one has {len(name)}).")
+        elif not NAME_PATTERN.fullmatch(name):
             problems.append("Name: 1 to 40 characters, lowercase letters, digits and dashes.")
         if recipe not in recipes:
             problems.append("Recipe: choose one of the listed recipes.")
-        if not (jobs.isdigit() and 1 <= int(jobs) <= MAX_JOBS):
+        if not _number(jobs, 1, MAX_JOBS):
             problems.append(f"Jobs: a whole number from 1 to {MAX_JOBS}.")
-        if not (events_per_job.isdigit() and 1 <= int(events_per_job) <= MAX_EVENTS):
+        if not _number(events_per_job, 1, MAX_EVENTS):
             problems.append(f"Events per job: a whole number from 1 to {MAX_EVENTS}.")
         if problems:
             return home(request, form=form, error=" ".join(problems), status_code=422)
@@ -429,29 +519,34 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
             return home(request, form=form, error=f"Temporal refused: {e.message}",
                         status_code=409)
         starting[name] = _clock()
+        states.pop(name, None)
+        paused.pop(name, None)
         return RedirectResponse(f"/campaigns/{name}", status_code=303)
 
     @app.get("/campaigns/{name}", response_class=HTMLResponse)
-    def show_campaign(request: Request, name: str, notice: str | None = None):
+    async def show_campaign(request: Request, name: str, notice: str | None = None):
         check_name(name)
-        return campaign_page(request, name, notice=notice)
+        return await campaign_page(request, name, notice=notice)
 
     @app.get("/campaigns/{name}/grid", response_class=HTMLResponse)
-    def grid(request: Request, name: str):
+    async def grid(request: Request, name: str):
         check_name(name)
         view = campaign_view(catalog, settings, name)
         if view is None:
             if name not in starting:
-                raise HTTPException(404, f"no campaign named {name}")
+                raise HTTPException(404, f"No campaign named {name}.")
             return HTMLResponse("<p>Starting…</p>")
-        return render(request, "_grid.html", {"name": name, "view": view})
+        return render(request, "_grid.html", {"name": name, "view": view, "oob": True,
+                                              **await campaign_context(name)})
 
     @app.get("/campaigns/{name}/jobs/{job}/steps/{step}", response_class=HTMLResponse)
-    def cell_detail(request: Request, name: str, job: int, step: str):
+    async def cell_detail(request: Request, name: str, job: int, step: str):
         check_name(name)
         detail = cell_view(catalog, settings, name, job, step)
         if detail is None:
-            raise HTTPException(404, "no such cell")
+            raise HTTPException(404, "No such cell.")
+        if (await campaign_context(name))["finished"]:
+            detail["can_retry"] = detail["can_cancel"] = False
         partial = request.headers.get("HX-Request") == "true"
         return render(request, "_cell_detail.html", {"name": name, "d": detail,
                                                      "partial": partial})
@@ -460,7 +555,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
     async def retry(request: Request, name: str, job: int, step: str):
         check_name(name)
         if cell_view(catalog, settings, name, job, step) is None:
-            raise HTTPException(404, "no such cell")
+            raise HTTPException(404, "No such cell.")
         return await signal(request, name, job_workflow_id(name, job), "retry_step", step,
                             notice="retry")
 
@@ -469,7 +564,7 @@ def create_app(settings: Settings, temporal_client=None) -> FastAPI:
         check_name(name)
         campaign = catalog.get_campaign(name)
         if campaign is None or not 1 <= job <= campaign.jobs:
-            raise HTTPException(404, "no such job")
+            raise HTTPException(404, "No such job.")
         return await signal(request, name, job_workflow_id(name, job), "cancel_job",
                             notice="cancel")
 

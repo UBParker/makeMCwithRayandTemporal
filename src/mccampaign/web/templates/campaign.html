@@ -1,19 +1,18 @@
 {% extends "base.html" %}
 {% block title %}{{ name }}{% endblock %}
 {% block head %}
-{% if starting and not stalled %}<meta http-equiv="refresh" content="{{ refresh_s }}">{% endif %}
+{% if starting and not stalled and state != "failed" %}<meta http-equiv="refresh" content="{{ refresh_s }}">{% endif %}
 {% endblock %}
 {% block heading %}Campaign: {{ name }}{% endblock %}
 {% block actions %}
-{% if not starting %}
-<form method="post" action="/campaigns/{{ name }}/pause"><button type="submit" class="btn ghost">Pause</button></form>
-<form method="post" action="/campaigns/{{ name }}/resume"><button type="submit" class="btn ghost">Resume</button></form>
-{% endif %}
+{% if not starting %}<div id="campaign-actions" class="campaign-actions">{% include "_actions.html" %}</div>{% endif %}
 <a class="btn" href="/">New campaign</a>
 {% endblock %}
 {% block content %}
-{% if starting and stalled %}
-<p class="message error" role="alert">This campaign has not appeared after {{ timeout_s }} seconds. Check the <a href="{{ TEMPORAL_UI }}/namespaces/default/workflows/campaign-{{ name }}">Temporal page</a>.</p>
+{% if starting and state == "failed" %}
+<p class="message error" role="alert">This campaign stopped with an error. See the <a href="{{ campaign_url(name) }}">Temporal page</a>.</p>
+{% elif starting and stalled %}
+<p class="message error" role="alert">This campaign has not appeared after {{ timeout_s }} seconds. Check the <a href="{{ campaign_url(name) }}">Temporal page</a>.</p>
 {% elif starting %}
 <p class="message" role="status">Starting campaign {{ name }}. This page reloads every {{ refresh_s }} seconds until the first records arrive.</p>
 {% else %}
@@ -23,20 +22,25 @@
 <div id="grid" hx-get="/campaigns/{{ name }}/grid" hx-trigger="{{ GRID_POLL }}" hx-swap="innerHTML">
 {% include "_grid.html" %}
 </div>
-
-<div class="legend">
-  <span><span class="dot cell-good"></span>✓ good</span>
-  <span><span class="dot cell-running"></span>▶ running</span>
-  <span><span class="dot cell-retrying"></span>↻ retrying by itself</span>
-  <span><span class="dot cell-needs_you"></span>✕ gave up, needs you</span>
-  <span><span class="dot cell-cancelled"></span>– cancelled</span>
-  <span><span class="dot cell-waiting"></span>waiting</span>
-</div>
+<script>
+  // Keep the grid's sideways scroll position when the poll replaces it (narrow screens).
+  (function () {
+    var left = 0;
+    document.body.addEventListener("htmx:beforeSwap", function (e) {
+      var wrap = e.detail.target.querySelector && e.detail.target.querySelector(".grid-wrap");
+      if (wrap) left = wrap.scrollLeft;
+    });
+    document.body.addEventListener("htmx:afterSwap", function (e) {
+      var wrap = e.detail.target.querySelector && e.detail.target.querySelector(".grid-wrap");
+      if (wrap) wrap.scrollLeft = left;
+    });
+  })();
+</script>
 
 <div id="detail" aria-live="polite"><p class="muted">Click a cell to see its log, seed, inputs and attempt history.</p></div>
 
 <p class="links">
-  <a href="{{ TEMPORAL_UI }}/namespaces/default/workflows/campaign-{{ name }}">Temporal UI</a>
+  <a href="{{ campaign_url(name) }}">Temporal UI</a>
   · <a href="{{ RAY_UI }}">Ray dashboard</a>
   · <span class="muted">recipe {{ view.campaign.recipe_name }}, {{ view.campaign.events_per_job }} events per job, seed {{ view.campaign.seed }}</span>
 </p>

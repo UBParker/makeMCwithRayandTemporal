@@ -1,0 +1,9 @@
+{#- Campaign buttons that apply now; the grid poll replaces them when the state changes. -#}
+{% if paused %}<span class="badge paused" title="No new step starts until you press Resume.">Paused</span>{% endif %}
+{% if not finished %}
+{% if paused %}
+<form method="post" action="/campaigns/{{ name }}/resume"><button type="submit" class="btn ghost">Resume</button></form>
+{% else %}
+<form method="post" action="/campaigns/{{ name }}/pause"><button type="submit" class="btn ghost">Pause</button></form>
+{% endif %}
+{% endif %}

@@ -5,7 +5,8 @@
 <section class="panel">
   <h2>Campaigns</h2>
   {% if campaigns %}
-  <table class="list">
+  <div class="table-wrap">
+  <table class="list campaigns">
     <thead><tr><th>Name</th><th>Recipe</th><th>Jobs</th><th>Events per job</th><th>Started (UTC)</th></tr></thead>
     <tbody>
     {% for c in campaigns %}
@@ -19,6 +20,7 @@
     {% endfor %}
     </tbody>
   </table>
+  </div>
   {% else %}
   <p class="muted">No campaigns yet.</p>
   {% endif %}
@@ -28,8 +30,8 @@
   <h2>New campaign</h2>
   <form method="post" action="/campaigns" class="new">
     <label>Name
-      <input name="name" value="{{ form.name }}" required pattern="[a-z0-9-]{1,40}" maxlength="40"
-             placeholder="qcd-test-01">
+      <input name="name" value="{{ form.name }}" required pattern="[a-z0-9\-]{1,40}"
+             title="1 to 40 characters: lowercase letters, digits and dashes" placeholder="qcd-test-01">
     </label>
     <label>Recipe
       <select name="recipe">

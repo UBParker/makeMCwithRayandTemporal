@@ -1,7 +1,10 @@
 import re
+from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
+from temporalio.client import WorkflowExecutionStatus
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -9,7 +12,7 @@ from mccampaign.catalog import Catalog
 from mccampaign.config import Settings
 from mccampaign.web import app as web_app
 from mccampaign.web.app import create_app
-from mccampaign.workflows import CampaignWorkflow
+from mccampaign.workflows import CampaignWorkflow, campaign_workflow_id, job_workflow_id
 
 
 class StubHandle:
@@ -20,14 +23,27 @@ class StubHandle:
     async def signal(self, name, *args):
         self.client.signals.append((self.id, name, args))
 
+    async def describe(self):
+        self.client.describes.append(self.id)
+        status = self.client.statuses.get(self.id, WorkflowExecutionStatus.RUNNING)
+        if status == "missing":
+            raise RPCError("workflow not found", RPCStatusCode.NOT_FOUND, b"")
+        return SimpleNamespace(status=status)
+
 
 class StubTemporal:
-    """Records workflow starts and signals instead of talking to Temporal."""
+    """Records workflow starts and signals instead of talking to Temporal.
 
-    def __init__(self, already_started=()):
+    statuses maps a workflow ID to the status describe() reports (default RUNNING),
+    or to "missing" for a workflow Temporal does not know.
+    """
+
+    def __init__(self, already_started=(), statuses=None):
         self.starts = []
         self.signals = []
+        self.describes = []
         self.already_started = set(already_started)
+        self.statuses = dict(statuses or {})
 
     async def start_workflow(self, workflow, arg, *, id, task_queue):
         if id in self.already_started:
@@ -121,6 +137,17 @@ def _text(html):
     return " ".join(re.sub(r"<[^>]+>", " ", html).replace("&nbsp;", " ").split())
 
 
+def _plain(html):
+    """Visible text with tags removed in place, so "page</a>." reads "page."."""
+    return " ".join(re.sub(r"<[^>]+>", "", html).split())
+
+
+def _temporal_link(name):
+    """Temporal UI address of a campaign's workflow; the ID is encoded as one path segment."""
+    workflow_id = quote(campaign_workflow_id(name), safe="")
+    return f"http://localhost:8233/namespaces/default/workflows/{workflow_id}"
+
+
 def _tile(html, label):
     match = re.search(rf"<b>([^<]*)</b>\s*<span>{label}</span>", html)
     assert match, f"no tile {label!r}"
@@ -204,7 +231,7 @@ def test_create_campaign_starts_workflow(client, temporal):
     assert r.status_code == 303 and r.headers["location"] == "/campaigns/demo"
     [(workflow, inp, workflow_id, task_queue)] = temporal.starts
     assert workflow is CampaignWorkflow.run
-    assert workflow_id == "campaign-demo" and task_queue == "mc-campaign"
+    assert workflow_id == campaign_workflow_id("demo") and task_queue == "mc-campaign"
     assert (inp.name, inp.jobs, inp.events_per_job) == ("demo", 3, 20)
     assert inp.recipe_path == str(web_app.REPO_ROOT / "recipes" / "fake.yaml")
     assert 1 <= inp.seed
@@ -246,7 +273,7 @@ def test_duplicate_name_message(client, temporal, seeded):
 
 
 def test_duplicate_name_reported_by_temporal(settings):
-    temporal = StubTemporal(already_started={"campaign-other"})
+    temporal = StubTemporal(already_started={campaign_workflow_id("other")})
     client = TestClient(create_app(settings, temporal_client=temporal))
     form = {"name": "other", "recipe": "fake", "jobs": "1", "events_per_job": "5"}
     r = client.post("/campaigns", data=form, follow_redirects=False)
@@ -258,7 +285,7 @@ def test_retry_button_signals_job_workflow(client, temporal, seeded):
     assert 'action="/campaigns/demo/jobs/4/steps/generate/retry"' in html
     r = client.post("/campaigns/demo/jobs/4/steps/generate/retry", follow_redirects=False)
     assert r.status_code == 303
-    assert temporal.signals == [("demo-job-4", "retry_step", ("generate",))]
+    assert temporal.signals == [(job_workflow_id("demo", 4), "retry_step", ("generate",))]
 
 
 def test_cancel_pause_resume_signal(client, temporal, seeded):
@@ -266,9 +293,9 @@ def test_cancel_pause_resume_signal(client, temporal, seeded):
     client.post("/campaigns/demo/pause", follow_redirects=False)
     client.post("/campaigns/demo/resume", follow_redirects=False)
     assert temporal.signals == [
-        ("demo-job-2", "cancel_job", ()),
-        ("campaign-demo", "pause", ()),
-        ("campaign-demo", "resume", ()),
+        (job_workflow_id("demo", 2), "cancel_job", ()),
+        (campaign_workflow_id("demo"), "pause", ()),
+        (campaign_workflow_id("demo"), "resume", ()),
     ]
 
 
@@ -285,7 +312,10 @@ def test_unreachable_temporal_shows_message(settings, seeded, monkeypatch):
 
     monkeypatch.setattr(web_app.Client, "connect", refuse)
     client = TestClient(create_app(settings))  # connects lazily, on first use
-    assert client.get("/campaigns/demo").status_code == 200  # read-only pages still work
+    r = client.get("/campaigns/demo")
+    assert r.status_code == 200  # read-only pages still work, with no error banner
+    assert "stopped with an error" not in r.text and 'class="message' not in r.text
+    assert 'action="/campaigns/demo/pause"' in r.text
     r = client.post("/campaigns/demo/pause", follow_redirects=False)
     assert "Cannot reach Temporal at localhost:7233" in r.text
     form = {"name": "new-one", "recipe": "fake", "jobs": "1", "events_per_job": "5"}
@@ -367,7 +397,7 @@ def test_starting_page_stops_polling_after_60_seconds(client, monkeypatch):
     assert 'http-equiv="refresh"' not in r.text
     assert ("This campaign has not appeared after 60 seconds. Check the Temporal page."
             in re.sub(r"<[^>]+>", "", r.text))
-    assert 'href="http://localhost:8233/namespaces/default/workflows/campaign-slow"' in r.text
+    assert f'href="{_temporal_link("slow")}"' in r.text
 
 
 class ForbiddenCatalog:
@@ -383,3 +413,186 @@ def test_invalid_names_are_404_before_catalog_or_temporal(settings, temporal, mo
     assert client.post("/campaigns/Bad_Name/pause").status_code == 404
     assert client.post("/campaigns/Bad_Name/jobs/1/steps/generate/retry").status_code == 404
     assert temporal.signals == []
+
+
+# Campaign workflow state from Temporal.
+
+S = WorkflowExecutionStatus
+STOPPED = "This campaign stopped with an error. See the Temporal page."
+
+
+def _client_with(settings, status):
+    temporal = StubTemporal(statuses={campaign_workflow_id("demo"): status})
+    return TestClient(create_app(settings, temporal_client=temporal)), temporal
+
+
+def _buttons(html):
+    """Which campaign and cell buttons a page shows."""
+    found = re.findall(r'action="/campaigns/demo/(pause|resume|jobs/\d+/cancel|'
+                       r'jobs/\d+/steps/\w+/retry)"', html)
+    return {b.split("/")[-1] for b in found}
+
+
+@pytest.mark.parametrize("status", [S.FAILED, S.TERMINATED, S.TIMED_OUT])
+def test_failed_campaign_workflow_shows_error_banner(settings, seeded, status):
+    client, _ = _client_with(settings, status)
+    r = client.get("/campaigns/demo")
+    assert r.status_code == 200
+    assert STOPPED in _plain(r.text)
+    assert f'href="{_temporal_link("demo")}"' in r.text
+    assert _buttons(r.text) == set()
+    assert STOPPED in _plain(client.get("/campaigns/demo/grid").text)  # also while polling
+
+
+@pytest.mark.parametrize("status, words", [
+    (S.COMPLETED, "This campaign has finished."),
+    (S.CANCELED, "This campaign was cancelled."),
+])
+def test_finished_campaign_shows_state_and_no_buttons(settings, seeded, status, words):
+    client, _ = _client_with(settings, status)
+    html = client.get("/campaigns/demo").text
+    assert words in _text(html) and STOPPED not in _text(html)
+    assert _buttons(html) == set()
+    # Job 4 needs you and job 2 is unfinished, but the campaign is over: no Retry or Cancel.
+    assert _buttons(client.get("/campaigns/demo/jobs/4/steps/generate").text) == set()
+    assert _buttons(client.get("/campaigns/demo/jobs/2/steps/generate").text) == set()
+
+
+def test_missing_campaign_workflow_is_said_and_has_no_buttons(settings, seeded):
+    client, _ = _client_with(settings, "missing")
+    html = client.get("/campaigns/demo").text
+    assert "Temporal has no workflow for this campaign" in _text(html)
+    assert _buttons(html) == set()
+
+
+def test_running_campaign_shows_pause_only(client, seeded):
+    html = client.get("/campaigns/demo").text
+    assert _buttons(html) == {"pause"}
+    assert STOPPED not in _text(html) and "Paused" not in html
+
+
+def test_finished_job_has_no_cancel(client, seeded):
+    assert _buttons(client.get("/campaigns/demo/jobs/1/steps/generate").text) == set()
+    assert _buttons(client.get("/campaigns/demo/jobs/5/steps/generate").text) == set()
+    assert _buttons(client.get("/campaigns/demo/jobs/4/steps/generate").text) == {
+        "retry", "cancel"}
+
+
+def test_workflow_status_is_cached_for_a_few_seconds(settings, seeded, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(web_app, "_clock", lambda: now[0])
+    client, temporal = _client_with(settings, S.RUNNING)
+    client.get("/campaigns/demo")
+    client.get("/campaigns/demo/grid")
+    client.get("/campaigns/demo/grid")
+    assert temporal.describes == [campaign_workflow_id("demo")]
+    now[0] += 10
+    client.get("/campaigns/demo/grid")
+    assert len(temporal.describes) == 2
+
+
+def test_starting_campaign_whose_workflow_failed_shows_banner(settings):
+    temporal = StubTemporal(statuses={campaign_workflow_id("fresh"): S.FAILED})
+    client = TestClient(create_app(settings, temporal_client=temporal))
+    client.post(
+        "/campaigns", data={"name": "fresh", "recipe": "fake", "jobs": "1", "events_per_job": "5"}
+    )
+    r = client.get("/campaigns/fresh")
+    assert STOPPED in _plain(r.text)
+    assert 'http-equiv="refresh"' not in r.text
+
+
+def test_paused_badge_and_matching_button(client, seeded):
+    client.post("/campaigns/demo/pause")
+    html = client.get("/campaigns/demo").text
+    assert re.search(r'class="badge paused"[^>]*>Paused<', html)
+    assert _buttons(html) == {"resume"}
+    assert re.search(r'class="badge paused"', client.get("/campaigns/demo/grid").text)
+    client.post("/campaigns/demo/resume")
+    html = client.get("/campaigns/demo").text
+    assert "Paused" not in html and _buttons(html) == {"pause"}
+
+
+def test_actions_are_refreshed_while_polling(client, seeded):
+    html = client.get("/campaigns/demo/grid").text
+    assert re.search(r'id="campaign-actions"[^>]*hx-swap-oob="true"', html)
+
+
+# Form.
+
+
+def test_name_field_pattern_is_valid_with_the_v_flag(client):
+    html = client.get("/").text
+    field = re.search(r'<input name="name"[^>]*>', html, re.S).group(0)
+    # Chromium compiles pattern with the v flag, where a bare "-" in a class is an error.
+    assert 'pattern="[a-z0-9\\-]{1,40}"' in field
+    assert "maxlength" not in field  # a long name is refused with a message, not cut
+
+
+def test_long_name_gets_a_message(client, temporal):
+    form = {"name": "x" * 41, "recipe": "fake", "jobs": "2", "events_per_job": "10"}
+    r = client.post("/campaigns", data=form)
+    assert r.status_code == 422
+    assert "Name: at most 40 characters (this one has 41)." in _text(r.text)
+    assert "x" * 41 in r.text  # kept in the field as typed
+    assert temporal.starts == []
+
+
+@pytest.mark.parametrize("field, words", [
+    ("jobs", "Jobs: a whole number from 1 to 500."),
+    ("events_per_job", "Events per job: a whole number from 1 to 100000."),
+])
+@pytest.mark.parametrize("value", ["²", "٣", "1" * 5000])
+def test_non_ascii_digits_get_a_message(client, temporal, field, words, value):
+    form = {"name": "ok-name", "recipe": "fake", "jobs": "2", "events_per_job": "10"}
+    form[field] = value
+    r = client.post("/campaigns", data=form)
+    assert r.status_code == 422
+    assert words in _text(r.text)
+    assert temporal.starts == []
+
+
+# Error pages.
+
+
+@pytest.mark.parametrize("path, words", [
+    ("/campaigns/nope", "No campaign named nope."),
+    ("/campaigns/demo/jobs/7/steps/generate", "No such cell."),
+    ("/campaigns/demo/jobs/abc/steps/generate", "No such page."),
+    ("/no/such/page", "No such page."),
+])
+def test_errors_are_html_pages(client, seeded, path, words):
+    r = client.get(path)
+    assert r.status_code == 404
+    assert r.headers["content-type"].startswith("text/html")
+    assert "<html" in r.text and 'href="/static/style.css"' in r.text
+    assert words in _text(r.text)
+    assert 'href="/"' in r.text
+
+
+def test_error_page_escapes_the_message(client):
+    r = client.post("/campaigns/nope/pause")
+    assert r.status_code == 404 and "<html" in r.text
+
+
+# Wording and layout.
+
+
+def test_retries_tile_singular_and_plural(client, catalog):
+    catalog.create_campaign("demo", "fake", "hash", "none", jobs=1, events_per_job=10, seed=7)
+    _attempt(catalog, 1, "generate", 1, ok=False, error="boom")
+    _attempt(catalog, 1, "generate", 2, ok=None)
+    assert _tile(client.get("/campaigns/demo").text, "automatic retry") == "1"
+    _attempt(catalog, 1, "generate", 3, ok=None)
+    assert _tile(client.get("/campaigns/demo").text, "automatic retries") == "2"
+
+
+def test_grid_layout_order_and_columns(client, seeded):
+    html = client.get("/campaigns/demo").text
+    table = html.index('<table class="grid"')
+    end = html.index("</table>", table)
+    legend, cost = html.index('class="legend"'), html.index('class="cost"')
+    assert end < legend < cost
+    assert html.count('class="legend"') == 1
+    assert re.search(r'<div class="grid-wrap">\s*<table class="grid"', html)  # scrolls alone
+    assert re.search(r'<col class="col-job">', html)
