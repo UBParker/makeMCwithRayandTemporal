@@ -14,7 +14,7 @@ You start a campaign from the web form: a name, a recipe from `recipes/`, a numb
 4. Outputs are written under a per-attempt temporary name and renamed when the step succeeds. Each one is recorded in a SQLite catalog with its SHA-256 checksum and lineage. If a step's outputs are already recorded with matching checksums in the same campaign, the step is not run again.
 5. When a job's steps are done, the job's quality checks run; when every job has finished, the campaign checks run.
 
-The web pages read only the catalog. Only the buttons (pause, resume, retry, cancel) talk to Temporal, as [signals](https://docs.temporal.io/sending-messages).
+The web pages read only the catalog. Two kinds of action talk to Temporal: the new-campaign form starts the campaign workflow, and the buttons (pause, resume, retry, cancel) send it or a job workflow [signals](https://docs.temporal.io/sending-messages).
 
 Each step's random seed is derived from the campaign seed, the job number and the step's position, and job `n` numbers its events from `n × 1,000,000 + 1` (`src/mccampaign/seeds.py`), so jobs do not share seeds or event numbers.
 
@@ -33,10 +33,17 @@ On one laptop, Ray's job is small: it decides how many containers fit at once. T
 
 ## Run it
 
-You need the [Temporal CLI](https://learn.temporal.io/getting_started/python/dev_environment/) and [uv](https://docs.astral.sh/uv/). The project uses Python 3.12. The quick start uses the fake runner, so it does not need Docker or the CMS image.
+You need:
+
+- git;
+- [uv](https://docs.astral.sh/uv/);
+- Python 3.12 (uv can install it for you);
+- the Temporal CLI: `brew install temporal` on macOS, or see [Temporal's install page](https://docs.temporal.io/cli/setup-cli) for other systems.
+
+The quick start uses the fake runner, so it does not need Docker or the CMS image. The real recipe also needs Docker running, `curl` and a system `python3` (the setup script uses both).
 
 ```sh
-git clone https://github.com/<your-username>/makeMCwithRayandTemporal
+git clone https://github.com/UBParker/makeMCwithRayandTemporal
 cd makeMCwithRayandTemporal
 brew install temporal
 uv sync
@@ -49,9 +56,9 @@ uv run mcc up
 - the worker, which starts a local Ray with its dashboard on http://localhost:8265;
 - the web app on http://localhost:8000.
 
-Port 8000 is often already taken by another local web server or a container. If it is, pick another port with `uv run mcc up --port 8011`. The Temporal port comes from `temporal_address` in the settings; ports 8233 and 8265 are fixed. If another Temporal dev server already holds the port, `mcc up` stops with an error.
+Before starting anything, `mcc up` checks three ports: the Temporal server port (from `temporal_address` in the settings, 7233 by default), the Temporal UI port 8233 and the web port. If one is taken it exits with a message such as `port 8000 is already in use; pass --port or stop the process using it`, naming the Temporal port when it is one of those. Only the web port can be changed with `--port`; port 8000 is often already taken by another local web server or a container, so `uv run mcc up --port 8011` is the usual fix. The Ray dashboard port 8265 is not checked.
 
-Open the web app, give the campaign a name (lowercase letters, digits and dashes), choose the `fake` recipe, and start it. The fake runner sleeps 0.2 s per step; to watch the grid fill in, start with `MCC_FAKE_SLEEP=5 uv run mcc up`.
+Open the web app, give the campaign a name (lowercase letters, digits and dashes, at most 40 characters), choose the `fake` recipe, and start it. The fake runner sleeps 0.2 s per step; to watch the grid fill in, start with `MCC_FAKE_SLEEP=5 uv run mcc up`.
 
 Settings come from `--config`, else `$MCC_CONFIG`, else `config/laptop.yaml`. Relative paths in the settings are taken from the repository root. Data goes to the git-ignored `data/` folder. `uv run mcc --help` lists the other commands: `worker` and `web` start one piece each, and `demo-kill` is described next.
 
@@ -104,7 +111,7 @@ The campaign page also shows a cost line: CPU-seconds per event and each step's 
 
 ## Quality checks
 
-Seven checks run on the final output named by the recipe (`nano.root` for the real recipe, read from its `Events` tree; `nano.npz` for the fake one) and on the fields listed in the recipe's `stat_fields`. They are in `src/mccampaign/checks.py`. A job's checks show as `pass` or `look` in the grid's last column.
+Seven checks run after the jobs, in `src/mccampaign/checks.py`. Two read the catalog: `steps_ok` and `unique_seeds`. The rest read the final output file named by the recipe (`nano.root` for the real recipe, read from its `Events` tree; `nano.npz` for the fake one) and the fields listed in the recipe's `stat_fields`. A job's checks show as `pass` or `look` in the grid's last column.
 
 Per job:
 
@@ -129,9 +136,13 @@ It needs Docker and a one-time setup:
 scripts/setup_cms.sh --no-pileup
 ```
 
-The script pulls the [`cmsopendata/cmssw_5_3_32-slc6_amd64_gcc472`](https://hub.docker.com/r/cmsopendata/cmssw_5_3_32-slc6_amd64_gcc472) image, clones both upstream tools at pinned commits into `data/upstream/`, and copies the START53_V27 conditions (about 240 MB) from CERN's public CVMFS server into `data/conddb/`. Without `--no-pileup` it also downloads the pileup MinBias file (about 4.3 GB) into `data/pileup/`; with it, the trigger step streams that file over XRootD from `eospublic.cern.ch`. All inputs come from the [CMS open data portal](https://opendata.cern.ch/) and CERN's public servers. Running the script again skips what is already in place.
+The script pulls the [`cmsopendata/cmssw_5_3_32-slc6_amd64_gcc472`](https://hub.docker.com/r/cmsopendata/cmssw_5_3_32-slc6_amd64_gcc472) image from Docker Hub, clones both upstream tools from GitHub at pinned commits into `data/upstream/`, and copies the START53_V27 conditions (about 240 MB) from CERN's public CVMFS server into `data/conddb/`. Every conditions file is checked against a content hash that follows from a file catalog pinned in the script.
 
-Then copy `config/laptop.yaml`, set `runner: docker` (and `docker_memory_mb` to the memory Docker may use), and start with that file:
+Without `--no-pileup` it also downloads the pileup MinBias file (about 4.3 GB) from the [CMS open data portal](https://opendata.cern.ch/) into `data/pileup/`, in 16 byte ranges at once (`PILEUP_PIECES` changes that), and checks its size and the adler32 checksum published in the [CERN Open Data record](https://opendata.cern.ch/record/37) for that file. Expect it to be slow: when this file was tried before the real run below, the download measured about 0.42 MB/s on one connection and about 1.6 MB/s with 8 ranges. That download has not been run end to end; the real run streamed the file instead. With `--no-pileup`, the trigger step streams the file over XRootD from `eospublic.cern.ch`.
+
+Running the script again skips what is already in place, resumes a partial pileup download, and re-verifies an existing pileup file against its checksum (fetching it again if it does not match).
+
+Then copy `config/laptop.yaml`, set `runner: docker`, and check `docker_memory_mb`. The real recipe asks for up to 2500 MB for one step (trigger and reconstruct), and Ray only starts a step when that much `docker_mb` is free, so `docker_memory_mb` must be at least 2500 or those steps wait forever. Set it no higher than the memory Docker may use. The real run below used the default 7000 with Docker Desktop given 7.8 GB, and every step then requested 2000 MB. Start with that file:
 
 ```sh
 uv run mcc --config my-laptop.yaml up
@@ -181,8 +192,17 @@ Work that remains before it could run: the storage layer accepts `gs://` paths, 
 - The real run was 1 job of 2 events. There is no measured events-per-hour figure, no speedup and no result for a large campaign.
 - `outlier_jobs` has not run on real output, since that takes at least 3 real jobs.
 
+## Known limits
+
+- The pileup download path is tested only against a local file.
+- The Google Cloud files have not been run.
+- `demo-kill` against a real Docker container is covered by a unit test only.
+- Job timings on a laptop stop counting while it sleeps.
+
 ## Licenses and credits
 
 This repository's own code is under the MIT license (see `LICENSE`).
 
-The two upstream tools it fetches at setup time, [cms-opendata-analyses/EventProductionExamplesTool](https://github.com/cms-opendata-analyses/EventProductionExamplesTool) and [cms-opendata-analyses/AOD2NanoAODOutreachTool](https://github.com/cms-opendata-analyses/AOD2NanoAODOutreachTool), are licensed GPL-3.0. They are not included in this repository; `scripts/setup_cms.sh` clones them into the git-ignored `data/upstream/` folder. The CMS software, container image, conditions and pileup data come from the [CMS open data portal](https://opendata.cern.ch/) and are not included either.
+The two upstream tools it fetches at setup time, [cms-opendata-analyses/EventProductionExamplesTool](https://github.com/cms-opendata-analyses/EventProductionExamplesTool) and [cms-opendata-analyses/AOD2NanoAODOutreachTool](https://github.com/cms-opendata-analyses/AOD2NanoAODOutreachTool), are licensed GPL-3.0. They are not included in this repository; `scripts/setup_cms.sh` clones them into the git-ignored `data/upstream/` folder. The container image comes from [Docker Hub](https://hub.docker.com/r/cmsopendata/cmssw_5_3_32-slc6_amd64_gcc472) and the upstream tools from GitHub; the conditions and pileup data come from CERN's servers and the [CMS open data portal](https://opendata.cern.ch/). None of them is included.
+
+`src/mccampaign/web/static/htmx-2.0.11.min.js` is third-party code ([htmx](https://github.com/bigskysoftware/htmx/blob/master/LICENSE)) under the BSD Zero Clause License.
