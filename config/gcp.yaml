@@ -1,0 +1,16 @@
+# Not yet run. Provided so the move to Google Cloud is a configuration change.
+#
+# Settings for the worker on the Ray head node of cluster/gcp-ray.yaml. Copying files
+# between the bucket and a machine's disk is not built yet, so a gs:// storage root is
+# accepted by the storage layer but the Docker runner still needs a local job folder.
+storage_root: gs://YOUR-BUCKET/mc-campaign
+catalog_url: postgresql+psycopg://mcc:PASSWORD@CLOUD-SQL-HOST:5432/mcc
+# Connect to the running cluster. Each node declares its own "docker_mb" resource in
+# cluster/gcp-ray.yaml; docker_memory_mb below is only used when mcc starts a local Ray.
+ray_address: auto
+temporal_address: TEMPORAL-HOST:7233
+task_queue: mc-campaign
+runner: docker
+max_attempts: 3
+heartbeat_timeout_s: 60
+docker_memory_mb: 7000

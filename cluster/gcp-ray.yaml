@@ -1,0 +1,74 @@
+# Not yet run. Provided so the move to Google Cloud is a configuration change.
+#
+# A Ray cluster on Google Compute Engine for recipes/qcd-2012.yaml. Intel (x86_64) machines
+# run the CMS image natively, without the emulation a Mac needs.
+# Start it with:  ray up cluster/gcp-ray.yaml
+# Format: https://docs.ray.io/en/latest/cluster/vms/user-guides/launching-clusters/gcp.html
+#
+# The "docker_mb" resource: when mcc starts a local Ray it declares this resource itself
+# (settings.docker_memory_mb). With a cluster address (ray_address in config/gcp.yaml) mcc
+# connects to Ray as it is, so every node must declare docker_mb here, or no step will ever
+# be scheduled. Give it the memory Docker may use on that machine, in MB.
+cluster_name: mc-campaign
+
+provider:
+  type: gcp
+  region: us-central1
+  availability_zone: us-central1-a
+  project_id: YOUR-PROJECT-ID
+
+auth:
+  ssh_user: ubuntu
+
+max_workers: 10
+idle_timeout_minutes: 10
+
+available_node_types:
+  ray_head:
+    # The head runs the mcc worker only; steps go to the worker nodes.
+    resources: {"CPU": 0, "docker_mb": 0}
+    node_config:
+      machineType: n2-standard-4
+      disks:
+        - boot: true
+          autoDelete: true
+          type: PERSISTENT
+          initializeParams:
+            diskSizeGb: 100
+            sourceImage: projects/deeplearning-platform-release/global/images/family/common-cpu
+  ray_worker:
+    min_workers: 0
+    max_workers: 10
+    # n2-standard-8: 8 vCPUs, 32 GB. Leave about 4 GB for the system and Ray.
+    resources: {"CPU": 8, "docker_mb": 28000}
+    node_config:
+      machineType: n2-standard-8
+      disks:
+        - boot: true
+          autoDelete: true
+          type: PERSISTENT
+          initializeParams:
+            # The CMS image alone is about 15 GB.
+            diskSizeGb: 100
+            sourceImage: projects/deeplearning-platform-release/global/images/family/common-cpu
+      scheduling:
+        - preemptible: true
+
+head_node_type: ray_head
+
+file_mounts:
+  /home/ubuntu/opendata-mc-campaign: .
+
+setup_commands:
+  - pip install "ray[default]" -e "/home/ubuntu/opendata-mc-campaign[cloud]"
+  - cd /home/ubuntu/opendata-mc-campaign && bash scripts/setup_cms.sh --no-pileup
+
+# Declared again on the command line, so the resources do not depend on the launcher
+# passing the node type's "resources" through.
+head_start_ray_commands:
+  - ray stop
+  - ray start --head --port=6379 --dashboard-host=0.0.0.0 --num-cpus=0 --resources='{"docker_mb": 0}' --autoscaling-config=~/ray_bootstrap_config.yaml
+
+worker_start_ray_commands:
+  - ray stop
+  - ray start --address=$RAY_HEAD_IP:6379 --num-cpus=8 --resources='{"docker_mb": 28000}'

@@ -8,18 +8,28 @@ import ray
 from mccampaign.runner import StepRequest, StepResult, get_runner
 
 
-def init_ray(address: str | None, docker_memory_mb: int, num_cpus: int | None = None) -> None:
+def init_ray(
+    address: str | None,
+    docker_memory_mb: int,
+    num_cpus: int | None = None,
+    dashboard: bool = False,
+) -> None:
     """Connect to Ray, or start a local Ray. Does nothing if Ray is already initialised.
 
     The custom resource stands for the memory Docker may use: Ray itself sees the
-    machine's full memory, not the limit of the Docker VM.
+    machine's full memory, not the limit of the Docker VM. A local Ray serves its
+    dashboard on http://localhost:8265 only when asked (the worker asks; tests do not).
     """
     if ray.is_initialized():
         return
     if address:
         ray.init(address=address)
     else:
-        ray.init(num_cpus=num_cpus, resources={"docker_mb": docker_memory_mb})
+        ray.init(
+            num_cpus=num_cpus,
+            resources={"docker_mb": docker_memory_mb},
+            include_dashboard=dashboard,
+        )
 
 
 # Runner settings read from the environment. Ray's worker processes keep the environment

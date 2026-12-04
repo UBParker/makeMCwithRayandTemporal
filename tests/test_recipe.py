@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from mccampaign.recipe import load_recipe, recipe_hash, render_command
+from mccampaign.recipe import load_recipe, recipe_hash, render_command, resolve_mounts
 
 
 def test_load_fake_recipe():
@@ -64,5 +64,58 @@ steps:
 def test_render_command_fills_placeholders():
     step = load_recipe("recipes/fake.yaml").steps[0]
     out = render_command(step, job=3, events=5, seed=42, first_event=3_000_001)
-    assert "{" not in out
-    assert "3" in out and "5" in out and "42" in out and "3000001" in out
+    assert out == "fake-generate --job 3 --events 5 --seed 42 --first-event 3000001"
+
+
+def test_recipe_errors_name_the_file(tmp_path):
+    path = tmp_path / "broken.yaml"
+    path.write_text("name: broken\nimage: none\nfinal_output: x\nsteps:\n  - name: only\n")
+    with pytest.raises(ValueError, match=str(path)):
+        load_recipe(str(path))
+
+
+def test_recipe_mounts_resolve_against_the_recipe_folder(tmp_path):
+    path = tmp_path / "recipes" / "m.yaml"
+    path.parent.mkdir()
+    path.write_text(
+        """
+name: m
+image: none
+final_output: out.npz
+mounts: ["../data/tools:/tools", "/abs/pileup:/pileup"]
+steps:
+  - name: first
+    command: "make out.npz"
+    outputs: [out.npz]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+"""
+    )
+    r = load_recipe(str(path))
+    assert r.mounts == ("../data/tools:/tools", "/abs/pileup:/pileup")
+    assert resolve_mounts(r, str(path)) == (
+        (str(tmp_path / "data" / "tools"), "/tools"),
+        ("/abs/pileup", "/pileup"),
+    )
+
+
+def test_recipe_rejects_a_mount_without_absolute_target(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        """
+name: bad
+image: none
+final_output: out.npz
+mounts: ["../data/tools"]
+steps:
+  - name: first
+    command: "make out.npz"
+    outputs: [out.npz]
+    cpus: 1
+    memory_mb: 100
+    timeout_s: 30
+"""
+    )
+    with pytest.raises(ValueError, match="mount"):
+        load_recipe(str(path))

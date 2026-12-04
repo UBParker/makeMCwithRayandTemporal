@@ -42,7 +42,7 @@ def build_worker(client: Client, settings: Settings) -> Worker:
 
 
 async def run_worker(settings: Settings) -> None:
-    init_ray(settings.ray_address, settings.docker_memory_mb)
+    init_ray(settings.ray_address, settings.docker_memory_mb, dashboard=True)
     client = await Client.connect(settings.temporal_address)
     await build_worker(client, settings).run()
 

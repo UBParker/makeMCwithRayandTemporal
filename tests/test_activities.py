@@ -14,7 +14,7 @@ from mccampaign import activities
 from mccampaign.config import Settings
 from mccampaign.execution import submit_step
 from mccampaign.recipe import load_recipe
-from mccampaign.runner import RunnerUnavailable, StepRequest
+from mccampaign.runner import RunnerUnavailable, StepRequest, StepResult
 from mccampaign.status import cell_status
 
 RECIPE = str(Path(__file__).resolve().parents[1] / "recipes" / "fake.yaml")
@@ -101,3 +101,33 @@ async def test_new_attempt_cancels_leftover_ray_task(ctx, monkeypatch):
         ray.get(first, timeout=10)
     await asyncio.sleep(3)  # longer than the first task would have slept
     assert not list(Path(ctx.storage.job_dir(CAMPAIGN, 1)).glob("gen.root.part*"))
+
+
+def test_docker_lineage_is_recorded_with_the_output(ctx):
+    recipe = load_recipe(RECIPE)
+    req = StepRequest(
+        campaign=CAMPAIGN,
+        job=1,
+        step=recipe.steps[0],
+        image=recipe.image,
+        workdir=ctx.storage.ensure_job_dir(CAMPAIGN, 1),
+        events=EVENTS,
+        seed=1,
+        first_event=1,
+        attempt=1,
+    )
+    attempt_id = activities._prepare_attempt(ctx, req)
+    final = ctx.storage.path(CAMPAIGN, 1, "gen.root")
+    Path(ctx.storage.tmp_path(final, 1)).write_text("gen")
+    result = StepResult(
+        wall_s=1.0,
+        cpu_s=1.0,
+        log_tail="",
+        events=EVENTS,
+        image_digest="img@sha256:abc",
+        upstream_commit="Tool abc123",
+    )
+    activities._commit_outputs(ctx, recipe, req, attempt_id, result)
+    lineage = ctx.catalog.get_artifact(CAMPAIGN, 1, "gen.root").lineage
+    assert lineage["image_digest"] == "img@sha256:abc"
+    assert lineage["upstream_commit"] == "Tool abc123"

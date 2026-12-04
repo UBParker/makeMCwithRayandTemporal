@@ -1,0 +1,130 @@
+# 2012 QCD events (8 TeV, Pythia 6, pT-hat > 600 GeV) with CMSSW_5_3_32.
+#
+# Steps 1 to 3 follow the README of MCQCDProductionMLTrackInfo in
+# https://github.com/cms-opendata-analyses/EventProductionExamplesTool (branch 2012):
+# its step 0 (GEN,SIM), step 1 (DIGI,L1,DIGI2RAW,HLT with pileup) and step 2 (RECO to AODSIM),
+# with the same cmsDriver options and the same edits to the generated configurations.
+# Step 4 replaces the README's step 3 (a tracker-hit ntuple) with the AOD to NanoAOD-like
+# converter from https://github.com/cms-opendata-analyses/AOD2NanoAODOutreachTool, which
+# writes an "Events" tree that the quality checks read.
+#
+# Differences from the README, all needed to run unattended in the container:
+# - The README reads the START53_V27 conditions from /cvmfs on a virtual machine. Here
+#   scripts/setup_cms.sh copies those files from CERN's public CVMFS server into data/conddb/,
+#   which is mounted at the same /cvmfs path. (The image's own copy is a stripped version
+#   that lacks the records the trigger and reconstruction steps need.)
+# - The trigger and reconstruction steps put a copy of CaloTowerEEGeometric.map.gz with a
+#   trailing comment line ahead of the release's copy. CMSSW_5_3_32 reads that file in a
+#   `while (!gzeof(...))` loop, and in this image that loop reads the last line twice,
+#   which stops cmsRun with "Cell with id 3400723c is already mapped to a CaloTower".
+# - Each step sets its own random seed, event count and (for generation) first event number
+#   from the placeholders; the README uses fixed seeds and 10 events.
+# - The pileup input is the README's MinBias file. If scripts/setup_cms.sh has downloaded it
+#   into data/pileup/ it is read from there, otherwise it is streamed over XRootD from
+#   eospublic.cern.ch, as in the README.
+#
+# Commands run in a scratch folder with their inputs linked in, and read and write files by
+# bare name. {first_event} only matters at generation; later steps keep the event numbers
+# of their input. scripts/setup_cms.sh fetches what the mounts point at.
+#
+# Resources come from one measured run (1 job, 2 events, 2026-12-03, Apple silicon laptop,
+# image emulated as linux/amd64, docker stats sampled every ~5 s): peak memory about
+# 700 MB (generate), 1730 MB (trigger), 1490 MB (reconstruct), 140 MB (convert); wall time
+# 240 s (about 104 s of it with the laptop asleep), 476 s, 37 s and 27 s. The trigger
+# step's time was mostly spent waiting on the pileup file streamed over XRootD. Memory
+# limits keep headroom over those peaks. Time
+# limits allow for more events per job (generate used about 68 CPU-seconds per event), but
+# two events are too few to predict larger jobs well.
+name: qcd-2012
+image: cmsopendata/cmssw_5_3_32-slc6_amd64_gcc472
+final_output: nano.root
+stat_fields: [Jet_pt, Jet_eta]
+mounts:
+  - ../data/conddb:/cvmfs/cms-opendata-conddb.cern.ch
+  - ../data/upstream:/upstream
+  - ../data/pileup:/pileup
+steps:
+  - name: generate
+    command: |
+      set -e
+      ln -sf /cvmfs/cms-opendata-conddb.cern.ch/START53_V27 START53_V27
+      cmsDriver.py QCDForPF_8TeV_cfi.py --fileout file:gensim.root --mc --eventcontent RAWSIM --customise Configuration/StandardSequences/SimWithCastor_cff.customise,Configuration/DataProcessing/Utils.addMonitoring --beamspot Realistic8TeVCollision --datatier GEN-SIM --conditions=START53_V27::All --step GEN,SIM --datamix NODATAMIXER --python_filename gensim_cfg.py --no_exec -n {events}
+      sed -i 's/CKIN(3)=15\. /CKIN(3)=600./' gensim_cfg.py
+      grep -q 'CKIN(3)=600\.' gensim_cfg.py
+      cat >> gensim_cfg.py <<'EOF'
+      process.GlobalTag.connect = cms.string('sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/START53_V27.db')
+      process.source.firstEvent = cms.untracked.uint32({first_event})
+      process.source.firstLuminosityBlock = cms.untracked.uint32({job})
+      from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper
+      RandomNumberServiceHelper(process.RandomNumberGeneratorService).resetSeeds({seed})
+      EOF
+      cmsRun gensim_cfg.py
+    inputs: []
+    outputs: [gensim.root]
+    cpus: 1
+    memory_mb: 1500
+    timeout_s: 14400
+  - name: trigger
+    command: |
+      set -e
+      ln -sf /cvmfs/cms-opendata-conddb.cern.ch/START53_V27 START53_V27
+      MAPDIR=$CMSSW_BASE/src/Geometry/CaloTopology/data
+      mkdir -p $MAPDIR
+      (zcat $CMSSW_RELEASE_BASE/src/Geometry/CaloTopology/data/CaloTowerEEGeometric.map.gz; echo '# end') | gzip > $MAPDIR/CaloTowerEEGeometric.map.gz
+      PILEUP=/pileup/FEF2F4CC-0E6A-E111-96F6-0030487F1C57.root
+      if [ -f "$PILEUP" ]; then PILEUP=file:$PILEUP; else PILEUP=root://eospublic.cern.ch//eos/opendata/cms/MonteCarlo2012/Summer12/MinBias_TuneZ2star_8TeV-pythia6/GEN-SIM/START50_V13-v3/0002/FEF2F4CC-0E6A-E111-96F6-0030487F1C57.root; fi
+      echo "pileup input: $PILEUP"
+      cmsDriver.py step1 --filein file:gensim.root --fileout file:hlt.root --mc --eventcontent RAWSIM --runsScenarioForMC Run2012_AB_C_D_oneRunPerEra --datatier GEN-SIM-RAW --conditions=START53_V27::All --step DIGI,L1,DIGI2RAW,HLT:7E33v2 --python_filename hlt_cfg.py --no_exec --customise Configuration/DataProcessing/Utils.addMonitoring -n {events} --pileup_input "$PILEUP" --pileup 2012_Summer_50ns_PoissonOOTPU
+      sed -i "s/outputCommands = process.RAWSIMEventContent.outputCommands,/outputCommands = process.RAWSIMEventContent.outputCommands+cms.untracked.vstring('keep *_simSiPixelDigis_*_*','keep *_simSiStripDigis_*_*'),/" hlt_cfg.py
+      grep -q simSiPixelDigis hlt_cfg.py
+      cat >> hlt_cfg.py <<'EOF'
+      process.GlobalTag.connect = cms.string('sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/START53_V27.db')
+      from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper
+      RandomNumberServiceHelper(process.RandomNumberGeneratorService).resetSeeds({seed})
+      EOF
+      cmsRun hlt_cfg.py
+    inputs: [gensim.root]
+    outputs: [hlt.root]
+    cpus: 1
+    memory_mb: 2500
+    timeout_s: 7200
+  - name: reconstruct
+    command: |
+      set -e
+      ln -sf /cvmfs/cms-opendata-conddb.cern.ch/START53_V27 START53_V27
+      MAPDIR=$CMSSW_BASE/src/Geometry/CaloTopology/data
+      mkdir -p $MAPDIR
+      (zcat $CMSSW_RELEASE_BASE/src/Geometry/CaloTopology/data/CaloTowerEEGeometric.map.gz; echo '# end') | gzip > $MAPDIR/CaloTowerEEGeometric.map.gz
+      cmsDriver.py step2 --filein file:hlt.root --step RAW2DIGI,L1Reco,RECO,VALIDATION:validation_prod,DQM:DQMOfflinePOGMC --datatier AODSIM,DQM --conditions START53_V27::All --fileout file:reco.root --mc --eventcontent AODSIM,DQM --python_filename reco_cfg.py --no_exec --customise Configuration/DataProcessing/Utils.addMonitoring -n {events}
+      sed -i "s/outputCommands = process.AODSIMEventContent.outputCommands,/outputCommands = process.AODSIMEventContent.outputCommands+cms.untracked.vstring('keep *_simSiPixelDigis_*_*','keep *_simSiStripDigis_*_*','keep *_siPixelClusters_*_*','keep *_siStripClusters_*_*','keep *_g4SimHits_*_*','keep *_generalTracks_*_*'),/" reco_cfg.py
+      grep -q siPixelClusters reco_cfg.py
+      cat >> reco_cfg.py <<'EOF'
+      process.GlobalTag.connect = cms.string('sqlite_file:/cvmfs/cms-opendata-conddb.cern.ch/START53_V27.db')
+      from IOMC.RandomEngine.RandomServiceHelper import RandomNumberServiceHelper
+      RandomNumberServiceHelper(process.RandomNumberGeneratorService).resetSeeds({seed})
+      EOF
+      cmsRun reco_cfg.py
+    inputs: [hlt.root]
+    outputs: [reco.root]
+    cpus: 1
+    memory_mb: 2500
+    timeout_s: 7200
+  - name: convert
+    command: |
+      set -e
+      mkdir -p $CMSSW_BASE/src/workspace
+      cp -r /upstream/AOD2NanoAODOutreachTool $CMSSW_BASE/src/workspace/AOD2NanoAOD
+      (cd $CMSSW_BASE/src/workspace/AOD2NanoAOD && scram b -j2)
+      cp $CMSSW_BASE/src/workspace/AOD2NanoAOD/configs/simulation_cfg.py nano_cfg.py
+      ln -sf $CMSSW_BASE/src/workspace/AOD2NanoAOD/data data
+      cat >> nano_cfg.py <<'EOF'
+      process.source.fileNames = cms.untracked.vstring('file:reco.root')
+      process.maxEvents.input = cms.untracked.int32({events})
+      process.TFileService.fileName = 'nano.root'
+      EOF
+      cmsRun nano_cfg.py
+    inputs: [reco.root]
+    outputs: [nano.root]
+    cpus: 1
+    memory_mb: 1000
+    timeout_s: 3600

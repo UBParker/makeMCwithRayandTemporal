@@ -13,7 +13,7 @@ from mccampaign.catalog import Catalog
 from mccampaign.checks import campaign_checks, job_checks
 from mccampaign.config import Settings, load_settings
 from mccampaign.execution import cancel_step, cleanup_step, submit_step
-from mccampaign.recipe import Recipe, load_recipe, recipe_hash
+from mccampaign.recipe import Recipe, load_recipe, recipe_hash, resolve_mounts
 from mccampaign.runner import RunnerUnavailable, StepRequest, StepResult
 from mccampaign.seeds import derive_seed, first_event
 from mccampaign.storage import Storage
@@ -164,6 +164,7 @@ async def run_step(
         seed=derive_seed(campaign_seed, job, index),
         first_event=first_event(job),
         attempt=activity.info().attempt,
+        mounts=resolve_mounts(recipe, recipe_path),
     )
     await asyncio.to_thread(_close_open_attempts, ctx, req)
     if await asyncio.to_thread(_reuse_or_adopt, ctx, recipe, req):
@@ -228,7 +229,7 @@ def _reuse_or_adopt(ctx: _Context, recipe: Recipe, req: StepRequest) -> bool:
         req.campaign, req.job, req.step.name, req.attempt, req.seed
     )
     for name in unrecorded:
-        _record_output(ctx, recipe, req, name, attempt_id, events=None)
+        _record_output(ctx, recipe, req, name, attempt_id, result=None)
     ctx.catalog.finish_attempt(
         attempt_id,
         ok=True,
@@ -329,7 +330,7 @@ def _commit_outputs(
     for name in req.step.outputs:
         final = ctx.storage.path(req.campaign, req.job, name)
         ctx.storage.commit(ctx.storage.tmp_path(final, req.attempt), final)
-        _record_output(ctx, recipe, req, name, attempt_id, events=result.events)
+        _record_output(ctx, recipe, req, name, attempt_id, result=result)
     ctx.catalog.finish_attempt(
         attempt_id,
         ok=True,
@@ -346,8 +347,9 @@ def _record_output(
     req: StepRequest,
     name: str,
     attempt_id: int,
-    events: int | None,
+    result: StepResult | None,
 ) -> None:
+    """Record one output and its lineage; result is None for outputs adopted without a run."""
     path = ctx.storage.path(req.campaign, req.job, name)
     inputs = []
     for input_name in req.step.inputs:
@@ -361,14 +363,15 @@ def _record_output(
         path,
         ctx.storage.checksum(path),
         ctx.storage.size(path),
-        events,
+        result.events if result else None,
         attempt_id,
         lineage={
             "recipe": recipe.name,
             "recipe_hash": recipe_hash(recipe),
             "image": recipe.image,
-            "image_digest": None,  # not looked up in this version
-            "upstream_commit": None,  # not known to the recipe in this version
+            # Both None for the fake runner and for adopted outputs.
+            "image_digest": result.image_digest if result else None,
+            "upstream_commit": result.upstream_commit if result else None,
             "seed": req.seed,
             "inputs": inputs,
             "attempt": req.attempt,

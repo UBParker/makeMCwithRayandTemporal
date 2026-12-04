@@ -7,7 +7,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "temporalio>=1.7",
-    "ray>=2.30",
+    "ray[default]>=2.30",  # "default" adds the dashboard that `mcc up` links to
     "sqlalchemy>=2.0",
     "fsspec>=2024.6",
     "fastapi>=0.110",
