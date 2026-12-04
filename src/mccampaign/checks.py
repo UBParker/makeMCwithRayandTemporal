@@ -12,6 +12,7 @@ from mccampaign.storage import Storage
 
 OUTLIER_STANDARD_ERRORS = 5.0
 OUTLIER_MIN_JOBS = 3
+OUTLIER_MIN_VALUES = 10  # per job, for a field to be tested
 MAX_LISTED = 20  # duplicates listed in a check's detail; the count covers all of them
 
 Check = tuple[str, bool, dict]
@@ -37,11 +38,16 @@ def read_fields(path: str, fields: tuple[str, ...]) -> dict[str, np.ndarray]:
 
 
 def _tree_name(root_file) -> str:
-    """The "Events" tree if there is one, else the first tree in the file."""
+    """ "Events" if the file has that tree, else the first tree in the file.
+
+    "Events" is returned without a cycle number so that uproot picks the highest cycle.
+    """
     trees = [k for k, cls in root_file.classnames().items() if cls == "TTree"]
     if not trees:
         raise ValueError("no tree in the file")
-    return next((k for k in trees if k.split(";")[0] == "Events"), trees[0])
+    if any(k.split(";")[0] == "Events" for k in trees):
+        return "Events"
+    return trees[0]
 
 
 def field_stats(values: np.ndarray) -> dict:
@@ -88,7 +94,8 @@ def job_checks(
 
     found = int(len(data["event"]))
     stats = {name: field_stats(data[name]) for name in recipe.stat_fields}
-    stats_ok = all(s["n"] > 0 and s["bad_fraction"] == 0 for s in stats.values())
+    # An empty field (n == 0) passes: a job of a few events can have an empty collection.
+    stats_ok = all(s["bad_fraction"] == 0 for s in stats.values())
     return results + [
         ("event_count", found == events, {"expected": events, "found": found}),
         ("readable", True, {"path": path, "fields": list(recipe.stat_fields)}),
@@ -151,32 +158,49 @@ def _outlier_jobs(
 ) -> Check:
     """Flag a job whose mean is more than 5 standard errors from the other jobs' mean.
 
-    The standard error of the difference combines the job's own (std / sqrt(n)) with
-    that of the other jobs' mean, taken from the spread of their per-job means. Using
-    that spread keeps one far-off job from making every other job look like an outlier.
+    The standard error of the difference combines the job's own (sample std / sqrt(n))
+    with that of the other jobs' mean, taken from the spread of their per-job means.
+    Using that spread keeps one far-off job from making every other job look like an
+    outlier. A job with no values for a field has no data for it. A field is skipped
+    when a job with data has fewer than 10 values or fewer than 3 jobs have data.
     """
     if len(outputs) < OUTLIER_MIN_JOBS:
         skipped = f"needs at least {OUTLIER_MIN_JOBS} jobs with output, found {len(outputs)}"
         return ("outlier_jobs", True, {"outliers": [], "skipped": skipped, **extra})
     outliers = []
+    skipped_fields: dict[str, str] = {}
     for field in fields:
-        stats = {job: field_stats(data[field]) for job, data in outputs.items()}
-        stats = {job: s for job, s in stats.items() if s["n"] > 0}
-        if len(stats) < OUTLIER_MIN_JOBS:
+        values = {job: _finite(data[field]) for job, data in outputs.items()}
+        values = {job: v for job, v in values.items() if v.size > 0}
+        few = next((job for job, v in values.items() if v.size < OUTLIER_MIN_VALUES), None)
+        if few is not None:
+            skipped_fields[field] = f"fewer than {OUTLIER_MIN_VALUES} values in job {few}"
             continue
-        for job, s in stats.items():
-            others = np.array([o["mean"] for j, o in stats.items() if j != job])
+        if len(values) < OUTLIER_MIN_JOBS:
+            skipped_fields[field] = f"fewer than {OUTLIER_MIN_JOBS} jobs"
+            continue
+        means = {job: float(v.mean()) for job, v in values.items()}
+        for job, v in values.items():
+            others = np.array([m for j, m in means.items() if j != job])
             others_mean = float(others.mean())
-            se_job = s["std"] / math.sqrt(s["n"])
+            se_job = float(v.std(ddof=1)) / math.sqrt(v.size)
             se_others = float(others.std(ddof=1)) / math.sqrt(others.size)
             se = math.hypot(se_job, se_others)
-            diff = abs(s["mean"] - others_mean)
-            if diff > OUTLIER_STANDARD_ERRORS * se:
+            diff = abs(means[job] - others_mean)
+            flagged = diff > OUTLIER_STANDARD_ERRORS * se if se > 0 else diff > 0
+            if flagged:
                 outliers.append({
                     "job": job,
                     "field": field,
-                    "mean": s["mean"],
+                    "mean": means[job],
                     "others_mean": others_mean,
-                    "standard_errors": diff / se if se > 0 else None,
+                    # A string, so the detail stores as JSON.
+                    "standard_errors": diff / se if se > 0 else "inf",
                 })
-    return ("outlier_jobs", not outliers, {"outliers": outliers, **extra})
+    detail = {"outliers": outliers, "skipped_fields": skipped_fields, **extra}
+    return ("outlier_jobs", not outliers, detail)
+
+
+def _finite(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values, dtype=float).ravel()
+    return values[np.isfinite(values)]

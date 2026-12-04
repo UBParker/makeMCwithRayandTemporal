@@ -107,10 +107,34 @@ def test_read_fields_root_flattens_jagged_fields():
     with mock.patch("mccampaign.checks.uproot.open", return_value=root_file) as opened:
         data = read_fields("out.root", ("Muon_pt",))
     opened.assert_called_once_with("out.root")
-    root_file.__getitem__.assert_called_once_with("Events;1")
+    root_file.__getitem__.assert_called_once_with("Events")
     tree.arrays.assert_called_once_with(["event", "Muon_pt"], library="ak")
     assert data["event"].tolist() == [1, 2, 3]
     assert data["Muon_pt"].tolist() == [10.0, 20.0, 30.0]
+
+
+def mock_root_file(classnames: dict):
+    tree = mock.MagicMock()
+    tree.arrays.return_value = ak.Array({"event": [1], "pt": [1.0]})
+    root_file = mock.MagicMock()
+    root_file.__enter__.return_value = root_file
+    root_file.classnames.return_value = classnames
+    root_file.__getitem__.return_value = tree
+    return root_file
+
+
+def test_read_fields_root_prefers_events_tree_and_lets_uproot_pick_the_cycle():
+    root_file = mock_root_file({"Runs;1": "TTree", "Events;1": "TTree", "Events;2": "TTree"})
+    with mock.patch("mccampaign.checks.uproot.open", return_value=root_file):
+        read_fields("out.root", ("pt",))
+    root_file.__getitem__.assert_called_once_with("Events")
+
+
+def test_read_fields_root_falls_back_to_first_tree():
+    root_file = mock_root_file({"meta;1": "TNamed", "Other;1": "TTree", "More;1": "TTree"})
+    with mock.patch("mccampaign.checks.uproot.open", return_value=root_file):
+        read_fields("out.root", ("pt",))
+    root_file.__getitem__.assert_called_once_with("Other;1")
 
 
 # job checks
@@ -172,8 +196,23 @@ def test_missing_stat_field_fails_readable(setup):
     data = load_final(storage, 1)
     del data["eta"]
     rewrite_final(storage, 1, **data)
-    ok, detail = by_name(job_checks(catalog, storage, recipe, CAMPAIGN, 1, EVENTS))["readable"]
+    results = by_name(job_checks(catalog, storage, recipe, CAMPAIGN, 1, EVENTS))
+    ok, detail = results["readable"]
     assert not ok and "eta" in detail["error"]
+    assert not results["field_stats"][0]
+
+
+def test_empty_field_passes_field_stats(setup):
+    # A job of a few events can legitimately have no entries in a collection.
+    catalog, storage, recipe = setup
+    run_fake_job(catalog, storage, recipe, 1)
+    data = load_final(storage, 1)
+    data["pt"] = np.array([], dtype=float)
+    rewrite_final(storage, 1, **data)
+    ok, detail = by_name(job_checks(catalog, storage, recipe, CAMPAIGN, 1, EVENTS))["field_stats"]
+    assert ok
+    assert detail["pt"] == {"n": 0, "mean": None, "std": None, "min": None, "max": None,
+                            "bad_fraction": 0.0}
 
 
 # campaign checks
@@ -230,6 +269,54 @@ def test_outlier_job_flagged(setup):
     ok, detail = by_name(campaign_checks(catalog, storage, recipe, CAMPAIGN))["outlier_jobs"]
     assert not ok
     assert [(o["job"], o["field"]) for o in detail["outliers"]] == [(3, "pt")]
+
+
+def test_outlier_skips_fields_with_few_values(setup):
+    catalog, storage, recipe = setup
+    for job in (1, 2, 3):
+        run_fake_job(catalog, storage, recipe, job, events=5)
+    ok, detail = by_name(campaign_checks(catalog, storage, recipe, CAMPAIGN))["outlier_jobs"]
+    assert ok and detail["outliers"] == []
+    assert detail["skipped_fields"] == {
+        "pt": "fewer than 10 values in job 1",
+        "eta": "fewer than 10 values in job 1",
+    }
+
+
+def test_outlier_treats_empty_field_as_no_data(setup):
+    catalog, storage, recipe = setup
+    for job in (1, 2, 3):
+        run_fake_job(catalog, storage, recipe, job)
+    data = load_final(storage, 2)
+    data["pt"] = np.array([], dtype=float)
+    rewrite_final(storage, 2, **data)
+    ok, detail = by_name(campaign_checks(catalog, storage, recipe, CAMPAIGN))["outlier_jobs"]
+    assert ok and detail["outliers"] == []
+    assert detail["skipped_fields"] == {"pt": "fewer than 3 jobs"}
+
+
+def test_outlier_identical_constant_field_not_flagged(setup):
+    catalog, storage, recipe = setup
+    for job in (1, 2, 3):
+        run_fake_job(catalog, storage, recipe, job)
+        data = load_final(storage, job)
+        data["pt"] = np.full(EVENTS, 5.0)
+        rewrite_final(storage, job, **data)
+    ok, detail = by_name(campaign_checks(catalog, storage, recipe, CAMPAIGN))["outlier_jobs"]
+    assert ok and detail["outliers"] == [] and detail["skipped_fields"] == {}
+
+
+def test_outlier_with_zero_standard_error_flags_a_different_constant(setup):
+    catalog, storage, recipe = setup
+    for job in range(1, 6):
+        run_fake_job(catalog, storage, recipe, job)
+        data = load_final(storage, job)
+        data["pt"] = np.full(EVENTS, 6.0 if job == 5 else 5.0)
+        rewrite_final(storage, job, **data)
+    ok, detail = by_name(campaign_checks(catalog, storage, recipe, CAMPAIGN))["outlier_jobs"]
+    assert not ok
+    assert [(o["job"], o["field"]) for o in detail["outliers"]] == [(5, "pt")]
+    assert detail["outliers"][0]["standard_errors"] == "inf"
 
 
 def test_outlier_skipped_under_three_jobs(setup):

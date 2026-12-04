@@ -42,6 +42,7 @@ def test_cost_summary(recipe):
     assert s["wasted_cpu_hours"] == 5 / 3600
     assert s["by_step"] == {"generate": 10 / 15, "reconstruct": 0.0, "convert": 5 / 15}
     assert s["estimated"] is False
+    assert s["unfinished"] == 0
 
 
 def test_cost_summary_no_events(recipe):
@@ -66,6 +67,7 @@ def test_cost_summary_estimates_missing_cpu_from_wall_time(recipe):
     assert s["cpu_hours"] == 18 / 3600
     assert s["wasted_cpu_hours"] == 8 / 3600
     assert s["cpu_s_per_event"] == 2.0
+    assert s["unfinished"] == 1
 
 
 def test_zero_wall_time_is_not_an_estimate(recipe):

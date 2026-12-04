@@ -21,7 +21,11 @@ def cost_summary(attempts: list[AttemptRow], artifacts: list[ArtifactRow], recip
     by_step = dict.fromkeys(cpus, 0.0)
     wasted = 0.0
     estimated = False
+    unfinished = 0
     for attempt in attempts:
+        if attempt.wall_s is None:  # no finish time yet: counted, contributes nothing
+            unfinished += 1
+            continue
         cpu_s, was_estimated = _cpu_s(attempt, cpus[attempt.step])
         estimated = estimated or was_estimated
         by_step[attempt.step] += cpu_s
@@ -35,4 +39,5 @@ def cost_summary(attempts: list[AttemptRow], artifacts: list[ArtifactRow], recip
         "cpu_hours": total / 3600,
         "wasted_cpu_hours": wasted / 3600,
         "estimated": estimated,
+        "unfinished": unfinished,
     }
