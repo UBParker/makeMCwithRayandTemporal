@@ -378,8 +378,17 @@ class Catalog:
     def record_check(
         self, campaign: str, job: int | None, name: str, ok: bool, detail: dict
     ) -> None:
+        """Insert, or replace the earlier result for (campaign, job, name)."""
         with Session(self.engine) as s, s.begin():
-            s.add(_Check(campaign=campaign, job=job, name=name, ok=ok, detail=detail))
+            # filter_by(job=None) becomes "job IS NULL", so campaign-level checks match too.
+            row = s.scalars(
+                select(_Check).filter_by(campaign=campaign, job=job, name=name)
+            ).one_or_none()
+            if row is None:
+                row = _Check(campaign=campaign, job=job, name=name)
+                s.add(row)
+            row.ok = ok
+            row.detail = detail
 
     def attempts(self, campaign: str) -> list[AttemptRow]:
         """All attempts of the campaign, ordered by id."""

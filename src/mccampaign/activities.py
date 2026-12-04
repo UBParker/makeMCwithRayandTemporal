@@ -1,4 +1,4 @@
-"""Temporal activities: record a campaign, run one step of one job, set cell flags."""
+"""Temporal activities: record a campaign, run one step of one job, set cell flags, run checks."""
 
 import asyncio
 import time
@@ -10,6 +10,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from mccampaign.catalog import Catalog
+from mccampaign.checks import campaign_checks, job_checks
 from mccampaign.config import Settings, load_settings
 from mccampaign.execution import cancel_step, cleanup_step, submit_step
 from mccampaign.recipe import Recipe, load_recipe, recipe_hash
@@ -105,12 +106,37 @@ async def set_flag(campaign: str, job: int, step: str, flag: str | None) -> None
 
 @activity.defn
 async def run_job_checks(campaign: str, recipe_path: str, job: int) -> bool:
-    return True  # the checks themselves come in a later task
+    """Run and store the job's checks; True if all passed."""
+    ctx = _ctx()
+    recipe = load_recipe(recipe_path)
+
+    def run() -> bool:
+        events = ctx.catalog.get_campaign(campaign).events_per_job
+        results = job_checks(ctx.catalog, ctx.storage, recipe, campaign, job, events)
+        return _store_checks(ctx, campaign, job, results)
+
+    return await asyncio.to_thread(run)
 
 
 @activity.defn
 async def run_campaign_checks(campaign: str, recipe_path: str) -> bool:
-    return True  # the checks themselves come in a later task
+    """Run and store the campaign-wide checks; True if all passed."""
+    ctx = _ctx()
+    recipe = load_recipe(recipe_path)
+
+    def run() -> bool:
+        results = campaign_checks(ctx.catalog, ctx.storage, recipe, campaign)
+        return _store_checks(ctx, campaign, None, results)
+
+    return await asyncio.to_thread(run)
+
+
+def _store_checks(
+    ctx: _Context, campaign: str, job: int | None, results: list[tuple[str, bool, dict]]
+) -> bool:
+    for name, ok, detail in results:
+        ctx.catalog.record_check(campaign, job, name, ok, detail)
+    return all(ok for _, ok, _ in results)
 
 
 # Running one step.

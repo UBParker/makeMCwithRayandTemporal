@@ -133,6 +133,22 @@ def test_record_checks(tmp_path):
     ]
 
 
+def test_record_check_again_replaces_earlier_result(tmp_path):
+    c = cat(tmp_path)
+    c.create_campaign("a", "fake", "h", "none", 2, 5, 7)
+    c.record_check("a", 1, "event_count", False, {"found": 4})
+    c.record_check("a", 2, "event_count", True, {"found": 5})
+    c.record_check("a", None, "unique_events", False, {"count": 1})
+    c.record_check("a", 1, "event_count", True, {"found": 5})
+    c.record_check("a", None, "unique_events", True, {"count": 0})
+    rows = c.checks("a")
+    assert [(r.job, r.name, r.ok, r.detail) for r in rows] == [
+        (1, "event_count", True, {"found": 5}),
+        (2, "event_count", True, {"found": 5}),
+        (None, "unique_events", True, {"count": 0}),
+    ]
+
+
 def test_sqlite_file_uses_wal_and_busy_timeout(tmp_path):
     c = cat(tmp_path)
     c.create_campaign("a", "fake", "h", "none", 2, 5, 7)
