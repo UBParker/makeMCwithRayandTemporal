@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -16,6 +16,8 @@ import ray
 import yaml
 from temporalio.client import Client, WorkflowHandle
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
+
+from ray.exceptions import TaskCancelledError, WorkerCrashedError
 
 from mccampaign import activities
 from mccampaign.catalog import AttemptRow, Catalog
@@ -355,3 +357,37 @@ async def test_campaigns_named_like_each_others_jobs_both_finish(env):
     assert len(env.catalog.artifacts("job-1")) == 3
     assert len(env.catalog.artifacts("campaign")) == 6
 
+
+async def test_cancel_stops_a_short_step_quickly(env, monkeypatch):
+    # The shipped heartbeat timeout (60 s), and a step shorter than the old 10 s heartbeat.
+    env.settings = replace(env.settings, heartbeat_timeout_s=60)
+    monkeypatch.setenv("MCC_FAKE_SLEEP", "5")
+    cancelled = []
+    real_cancel = activities.cancel_step
+
+    def spy_cancel(ref, req, runner):
+        real_cancel(ref, req, runner)
+        cancelled.append((ref, req.step.name, time.monotonic()))
+
+    monkeypatch.setattr(activities, "cancel_step", spy_cancel)
+    async with env.worker():
+        campaign = await env.start(jobs=1)
+        await wait_until(lambda: env.attempts(1, "generate"), "generate to start")
+        await asyncio.sleep(0.5)
+        signalled = time.monotonic()
+        await env.job(1).signal(JobWorkflow.cancel_job)
+        await wait_until(lambda: cancelled, "the step's Ray task to be cancelled", timeout=3)
+        [(ref, step, at)] = cancelled
+        assert step == "generate" and at - signalled < 3
+        with pytest.raises((TaskCancelledError, WorkerCrashedError)):
+            ray.get(ref, timeout=10)
+        assert await env.job(1).result() == "cancelled"
+        assert await campaign.result() == {"good": 0, "needs_you": 0, "cancelled": 1}
+    job_dir = env.campaign_dir / "job-1"
+    await asyncio.sleep(max(0.0, signalled + 6 - time.monotonic()))  # past the step's 5 s
+    assert not (job_dir / "gen.root").exists()
+    assert not list(job_dir.glob("gen.root.part*"))
+    assert env.catalog.get_artifact(env.campaign, 1, "gen.root") is None
+    generate = env.attempts(1, "generate")
+    assert generate[-1].ok is False and generate[-1].error == "cancelled"
+    assert env.flags() == {(1, s): "cancelled" for s in STEPS}

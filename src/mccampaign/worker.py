@@ -37,7 +37,9 @@ def build_worker(client: Client, settings: Settings) -> Worker:
         activities=activities.ALL,
         max_concurrent_activities=MAX_CONCURRENT_ACTIVITIES,
         # Send each heartbeat promptly: a cancel only reaches a step in a heartbeat reply.
+        # Left at their defaults (60 s and 30 s), these would hold back the step's beats.
         max_heartbeat_throttle_interval=timedelta(seconds=heartbeat_s),
+        default_heartbeat_throttle_interval=timedelta(seconds=heartbeat_s),
     )
 
 

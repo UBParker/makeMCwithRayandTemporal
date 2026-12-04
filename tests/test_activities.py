@@ -131,3 +131,10 @@ def test_docker_lineage_is_recorded_with_the_output(ctx):
     lineage = ctx.catalog.get_artifact(CAMPAIGN, 1, "gen.root").lineage
     assert lineage["image_digest"] == "img@sha256:abc"
     assert lineage["upstream_commit"] == "Tool abc123"
+
+
+def test_heartbeat_interval_lets_a_cancel_arrive_within_a_second():
+    # The shipped heartbeat timeout is 60 s; a cancel only arrives in a heartbeat reply.
+    assert activities.heartbeat_interval_s(60) <= 1
+    assert activities.heartbeat_interval_s(None) <= 1
+    assert activities.heartbeat_interval_s(2) == 0.5

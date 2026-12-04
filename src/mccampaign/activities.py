@@ -18,11 +18,13 @@ from mccampaign.runner import RunnerUnavailable, StepRequest, StepResult
 from mccampaign.seeds import derive_seed, first_event
 from mccampaign.storage import Storage
 
-HEARTBEAT_EVERY_S = 10.0
+# A cancel reaches a running step only in the reply to one of its heartbeats, so this
+# bounds how long a cancelled step keeps running. The worker throttles to the same interval.
+HEARTBEAT_EVERY_S = 1.0
 
 
 def heartbeat_interval_s(heartbeat_timeout_s: float | None) -> float:
-    """Every 10 s, or more often when the timeout is short, so one late beat is not fatal."""
+    """Every second, or more often when the timeout is short, so one late beat is not fatal."""
     if not heartbeat_timeout_s:
         return HEARTBEAT_EVERY_S
     return min(HEARTBEAT_EVERY_S, heartbeat_timeout_s / 4)
